@@ -1374,9 +1374,7 @@ fn supports_starlark_text_glob_helpers() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        format!(
-            "{{\"entries\":[{{\"path\":\"notes/alpha.txt\",\"text\":\"alpha\\n\"}},{{\"path\":\"notes/nested/beta.txt\",\"text\":\"beta\\n\"}}],\"writes\":[{{\"path\":\"out/notes/alpha.txt\",\"bytes\":33}},{{\"path\":\"out/notes/nested/beta.txt\",\"bytes\":38}}],\"alpha\":\"# Source: notes/alpha.txt\\n\\nalpha\\n\",\"beta\":\"# Source: notes/nested/beta.txt\\n\\nbeta\\n\"}}\n"
-        )
+        "{\"entries\":[{\"path\":\"notes/alpha.txt\",\"text\":\"alpha\\n\"},{\"path\":\"notes/nested/beta.txt\",\"text\":\"beta\\n\"}],\"writes\":[{\"path\":\"out/notes/alpha.txt\",\"bytes\":33},{\"path\":\"out/notes/nested/beta.txt\",\"bytes\":38}],\"alpha\":\"# Source: notes/alpha.txt\\n\\nalpha\\n\",\"beta\":\"# Source: notes/nested/beta.txt\\n\\nbeta\\n\"}\n"
     );
 }
 

@@ -2276,12 +2276,12 @@ fn build_query_bindings(
 ) -> Result<IndexMap<String, Value>, AqError> {
     let mut bindings = IndexMap::new();
 
-    for pair in cli.arg.chunks_exact(2) {
+    for pair in cli.arg.as_chunks::<2>().0 {
         let name = parse_query_binding_name(&pair[0])?;
         bindings.insert(name, Value::String(pair[1].clone()));
     }
 
-    for pair in cli.argjson.chunks_exact(2) {
+    for pair in cli.argjson.as_chunks::<2>().0 {
         let name = parse_query_binding_name(&pair[0])?;
         let parsed = parse_json_str(&pair[1]).map_err(|error| {
             AqError::message(format!(
@@ -2291,7 +2291,7 @@ fn build_query_bindings(
         bindings.insert(name, parsed);
     }
 
-    for pair in cli.rawfile.chunks_exact(2) {
+    for pair in cli.rawfile.as_chunks::<2>().0 {
         let name = parse_query_binding_name(&pair[0])?;
         let path = PathBuf::from(&pair[1]);
         let contents = std::fs::read_to_string(&path)
@@ -2299,7 +2299,7 @@ fn build_query_bindings(
         bindings.insert(name, Value::String(contents));
     }
 
-    for pair in cli.slurpfile.chunks_exact(2) {
+    for pair in cli.slurpfile.as_chunks::<2>().0 {
         let name = parse_query_binding_name(&pair[0])?;
         let path = PathBuf::from(&pair[1]);
         let documents = read_path_with_tabular_coercion(
