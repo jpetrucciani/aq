@@ -90,13 +90,18 @@ fn run_aq_with_env_in_dir(
 
     let mut child = command.spawn().expect("aq should spawn");
     if let Some(stdin) = stdin {
-        use std::io::Write;
-        child
+        use std::io::{ErrorKind, Write};
+
+        match child
             .stdin
             .take()
             .expect("stdin should be available")
             .write_all(stdin.as_bytes())
-            .expect("stdin write should succeed");
+        {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => {}
+            Err(error) => panic!("stdin write should succeed: {error}"),
+        }
     }
     child.wait_with_output().expect("aq should exit")
 }
@@ -7525,6 +7530,40 @@ fn slurps_multiple_files() {
     );
     fs::remove_file(left).expect("left temp should delete");
     fs::remove_file(right).expect("right temp should delete");
+}
+
+#[test]
+fn merges_slurped_files_shallow_and_deep() {
+    let base = temp_file(
+        "base.yaml",
+        "service:\n  name: api\n  port: 8080\nflags:\n  - base\nmeta:\n  owner: ops\n",
+    );
+    let overlay = temp_file(
+        "overlay.yaml",
+        "service:\n  port: 8443\nflags:\n  - overlay\nmeta:\n  team: platform\nextra: true\n",
+    );
+    let output = run_aq(
+        &[
+            "--slurp",
+            ".[0] + .[1], .[0] * .[1]",
+            base.to_str().expect("base path should be utf8"),
+            overlay.to_str().expect("overlay path should be utf8"),
+            "--compact",
+            "--output-format",
+            "json",
+        ],
+        None,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        concat!(
+            "{\"service\":{\"port\":8443},\"flags\":[\"overlay\"],\"meta\":{\"team\":\"platform\"},\"extra\":true}\n",
+            "{\"service\":{\"name\":\"api\",\"port\":8443},\"flags\":[\"overlay\"],\"meta\":{\"owner\":\"ops\",\"team\":\"platform\"},\"extra\":true}\n",
+        )
+    );
+    fs::remove_file(base).expect("base temp should delete");
+    fs::remove_file(overlay).expect("overlay temp should delete");
 }
 
 #[test]

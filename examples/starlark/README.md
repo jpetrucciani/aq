@@ -50,7 +50,7 @@ printf '%s\n' '{"metadata":{"labels":{"tier":"backend ","name":" api "}},"items"
 ```
 
 ```json
-{"metadata":{"labels":{"tier":"BACKEND","name":"api"}},"items":["one",2]}
+{ "metadata": { "labels": { "tier": "BACKEND", "name": "api" } }, "items": ["one", 2] }
 ```
 
 Summarize config maps from the bundled manifest fixtures:
@@ -62,7 +62,7 @@ aq -n --starlark-file examples/starlark/config_map_names.star --starlark-filesys
 ```
 
 ```json
-["app-config","extra-config"]
+["app-config", "extra-config"]
 ```
 
 Sanitize contacts with regexes and digests:
@@ -73,7 +73,20 @@ printf '%s\n' '{"users":[{"name":"Alice","email":"alice@example.com"},{"name":"B
 ```
 
 ```json
-[{"name":"Alice","email":"***@example.com","token":"YWxpY2VAZXhhbXBsZS5jb20=","fingerprint":"b0592e381d5b6b5b8e14a53e089e693779525183161310286e48597d54a062b9"},{"name":"Bob","email":"***@example.com","token":"Ym9iQGV4YW1wbGUuY29t","fingerprint":"520593f928475d27316cfd9cebad542a9f82cd891e5409669807a6bde2e4660a"}]
+[
+  {
+    "name": "Alice",
+    "email": "***@example.com",
+    "token": "YWxpY2VAZXhhbXBsZS5jb20=",
+    "fingerprint": "b0592e381d5b6b5b8e14a53e089e693779525183161310286e48597d54a062b9"
+  },
+  {
+    "name": "Bob",
+    "email": "***@example.com",
+    "token": "Ym9iQGV4YW1wbGUuY29t",
+    "fingerprint": "520593f928475d27316cfd9cebad542a9f82cd891e5409669807a6bde2e4660a"
+  }
+]
 ```
 
 Generate a TOML application config from a script with no input:

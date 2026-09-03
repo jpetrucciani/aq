@@ -187,9 +187,7 @@ def run_case(
         if case.directive == "FAIL IGNORE MSG"
         else bool(expected_fragment and expected_fragment in normalized_stderr)
     )
-    status = (
-        "passed" if result.returncode != 0 and message_matches else "failed"
-    )
+    status = "passed" if result.returncode != 0 and message_matches else "failed"
     return {
         "status": status,
         "source": case.source,
@@ -256,7 +254,9 @@ def main() -> int:
         module_dir = Path(module_dir_raw)
         materialize_module_fixtures(module_dir)
         for case in harvested_cases:
-            case_cwd = module_dir if failure_case_requires_module_fixtures(case) else None
+            case_cwd = (
+                module_dir if failure_case_requires_module_fixtures(case) else None
+            )
             outcome = run_case(binary_path, case, args.timeout_seconds, case_cwd)
             status = outcome["status"]
             if status == "passed":

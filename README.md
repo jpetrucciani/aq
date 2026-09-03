@@ -35,6 +35,23 @@ aq -n --starlark '1 + 2'
 aq -n -P
 ```
 
+### Merging files
+
+Use `--slurp` to read multiple input documents into one array, then merge the
+first document with the second:
+
+```bash
+# Shallow object merge. Top-level keys from overlay.yaml replace base.yaml.
+aq --slurp '.[0] + .[1]' base.yaml overlay.yaml
+
+# Recursive object merge. Nested objects are merged, deepest values still let
+# overlay.yaml win.
+aq --slurp '.[0] * .[1]' base.yaml overlay.yaml
+
+# Merge every slurped document recursively, in file order.
+aq --slurp 'merge_all(true)' base.yaml env.yaml local.yaml
+```
+
 ## Docs
 
 - Site source: [`docs/`](docs/)

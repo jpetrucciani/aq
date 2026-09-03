@@ -212,12 +212,12 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 ### Type Conventions
 
 | Term | Meaning |
-| --- | --- |
+| ------------------------ | ---------------------------------------------------------------------------------- | ---------------------- |
 | `value` | Any aq-compatible structured value. |
 | `values` | `list[value]`. |
 | `text` | UTF-8 string. |
 | `format` | One of `json`, `jsonl`, `toml`, `yaml`, `csv`, `tsv`, or output-only `table`. |
-| `path` | `list[string | int]` path components. |
+| `path` | `list[string                                                                       | int]` path components. |
 | `paths` | `list[path]`. |
 | `date` | Typed Starlark date value. |
 | `datetime` | Typed Starlark datetime value. |
@@ -228,59 +228,59 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 
 ### Query and Rendering Helpers
 
-| Helper | Inputs | Returns | Notes |
-| --- | --- | --- | --- |
-| `aq.format()` | none | `string` | Current detected input format, or `"mixed"` when `--slurp` loaded heterogeneous inputs. |
-| `aq.query_all(filter, value)` | `filter: string`, `value: value` | `values` | Runs an `aq` query and returns the full result stream. |
-| `aq.query_one(filter, value)` | `filter: string`, `value: value` | `value` | Requires exactly one result. |
-| `aq.parse(text, format)` | `text: string`, `format: string` | `value` | Parses one text payload using `aq`'s normal collapse rules. |
-| `aq.parse_all(text, format)` | `text: string`, `format: string` | `values` | Always returns every parsed document. |
-| `aq.render(value, format, compact = False)` | `value: value`, `format: string`, `compact: bool` | `string` | Renders one value to text. |
-| `aq.render_all(values, format, compact = False)` | `values: values`, `format: string`, `compact: bool` | `string` | Renders multiple values using normal `aq` multi-result output semantics. |
+| Helper                                           | Inputs                                              | Returns  | Notes                                                                                   |
+| ------------------------------------------------ | --------------------------------------------------- | -------- | --------------------------------------------------------------------------------------- |
+| `aq.format()`                                    | none                                                | `string` | Current detected input format, or `"mixed"` when `--slurp` loaded heterogeneous inputs. |
+| `aq.query_all(filter, value)`                    | `filter: string`, `value: value`                    | `values` | Runs an `aq` query and returns the full result stream.                                  |
+| `aq.query_one(filter, value)`                    | `filter: string`, `value: value`                    | `value`  | Requires exactly one result.                                                            |
+| `aq.parse(text, format)`                         | `text: string`, `format: string`                    | `value`  | Parses one text payload using `aq`'s normal collapse rules.                             |
+| `aq.parse_all(text, format)`                     | `text: string`, `format: string`                    | `values` | Always returns every parsed document.                                                   |
+| `aq.render(value, format, compact = False)`      | `value: value`, `format: string`, `compact: bool`   | `string` | Renders one value to text.                                                              |
+| `aq.render_all(values, format, compact = False)` | `values: values`, `format: string`, `compact: bool` | `string` | Renders multiple values using normal `aq` multi-result output semantics.                |
 
 ### Temporal Helpers
 
-| Helper | Inputs | Returns | Notes |
-| --- | --- | --- | --- |
-| `aq.date(text)` | `text: string` | `date` | Parses an ISO-style date. |
-| `aq.datetime(text)` | `text: string` | `datetime` | Parses an ISO-style datetime. |
-| `aq.timedelta(...)` | duration fields | `timedelta` | Supports `weeks`, `days`, `hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`, `nanoseconds`. |
-| `date` methods | receiver: `date` | `date`, `datetime`, `int`, `string` | `.weekday()`, `.isoformat()`, `.replace(...)`, `.at(...)`, plus `.year`, `.month`, `.day`, `.ordinal`. |
-| `datetime` methods | receiver: `datetime` | `date`, `datetime`, `float`, `int`, `string` | `.date()`, `.timestamp()`, `.weekday()`, `.isoformat()`, `.replace(...)`, plus `.year`, `.month`, `.day`, `.hour`, `.minute`, `.second`, `.ordinal`. |
-| `timedelta.total_seconds()` | receiver: `timedelta` | `float` | `timedelta` is Starlark-only and cannot be emitted directly to aq output formats. |
-| typed temporal preservation | parsed TOML dates/datetimes | typed values | TOML dates and datetimes stay typed inside Starlark instead of flattening to strings immediately. |
+| Helper                      | Inputs                      | Returns                                      | Notes                                                                                                                                                |
+| --------------------------- | --------------------------- | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aq.date(text)`             | `text: string`              | `date`                                       | Parses an ISO-style date.                                                                                                                            |
+| `aq.datetime(text)`         | `text: string`              | `datetime`                                   | Parses an ISO-style datetime.                                                                                                                        |
+| `aq.timedelta(...)`         | duration fields             | `timedelta`                                  | Supports `weeks`, `days`, `hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`, `nanoseconds`.                                              |
+| `date` methods              | receiver: `date`            | `date`, `datetime`, `int`, `string`          | `.weekday()`, `.isoformat()`, `.replace(...)`, `.at(...)`, plus `.year`, `.month`, `.day`, `.ordinal`.                                               |
+| `datetime` methods          | receiver: `datetime`        | `date`, `datetime`, `float`, `int`, `string` | `.date()`, `.timestamp()`, `.weekday()`, `.isoformat()`, `.replace(...)`, plus `.year`, `.month`, `.day`, `.hour`, `.minute`, `.second`, `.ordinal`. |
+| `timedelta.total_seconds()` | receiver: `timedelta`       | `float`                                      | `timedelta` is Starlark-only and cannot be emitted directly to aq output formats.                                                                    |
+| typed temporal preservation | parsed TOML dates/datetimes | typed values                                 | TOML dates and datetimes stay typed inside Starlark instead of flattening to strings immediately.                                                    |
 
 ### Structured Data and Path Helpers
 
-| Helper | Inputs | Returns | Notes |
-| --- | --- | --- | --- |
-| `aq.merge(left, right, deep = False)` | `value`, `value`, `bool` | `value` | Right-biased merge. `deep = True` merges nested objects recursively. |
-| `aq.merge_all(values, deep = False)` | `values`, `bool` | `value` | Folds `aq.merge(...)` across a non-empty list. |
-| `aq.drop_nulls(value, recursive = False)` | `value`, `bool` | `value` | Removes `null` object fields and array elements. |
-| `aq.sort_keys(value, recursive = False)` | `value`, `bool` | `value` | Sorts object keys lexicographically. |
-| `aq.get_path(value, path)` | `value`, `path` | `value` | Missing paths and out-of-range indexes yield `null`. |
-| `aq.set_path(value, path, replacement)` | `value`, `path`, `value` | `value` | Creates missing object/array structure as needed. |
-| `aq.delete_path(value, path)` | `value`, `path` | `value` | Removes one path. |
-| `aq.delete_paths(value, paths)` | `value`, `paths` | `value` | Removes many paths. |
-| `aq.pick_paths(value, paths)` | `value`, `paths` | `value` | jq-style projection, including `null` for missing picked paths. |
-| `aq.omit_paths(value, paths)` | `value`, `paths` | `value` | Removes explicit path lists. |
-| `aq.walk(value, function)` | `value`, `transform(value)` | `value` | Bottom-up recursive transform. |
-| `aq.walk_paths(value, function)` | `value`, `transform(path, value)` | `value` | Like `aq.walk(...)`, but includes the current path. |
-| `aq.paths(value, leaves_only = False)` | `value`, `bool` | `paths` | Stable depth-first traversal, excluding the root path. |
-| `aq.find_paths(value, function, leaves_only = False)` | `value`, `predicate(path, value)`, `bool` | `paths` | Returns the matching paths. |
-| `aq.collect_paths(value, function, leaves_only = False)` | `value`, callback, `bool` | `values` | Returns callback results in traversal order. |
-| `aq.pick_where(value, function, leaves_only = False)` | `value`, `predicate(path, value)`, `bool` | `value` | Predicate-driven projection. |
-| `aq.omit_where(value, function, leaves_only = False)` | `value`, `predicate(path, value)`, `bool` | `value` | Predicate-driven redaction. |
-| `aq.clean_k8s_metadata(value)` | `value` | `value` | Keeps portable manifest metadata, currently `name`, `generateName`, `namespace`, `labels`, and `annotations`, while dropping live-object fields like `uid`, `resourceVersion`, `managedFields`, and `ownerReferences`. Applies at manifest scope and within `List.items`. |
+| Helper                                                   | Inputs                                    | Returns  | Notes                                                                                                                                                                                                                                                                     |
+| -------------------------------------------------------- | ----------------------------------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `aq.merge(left, right, deep = False)`                    | `value`, `value`, `bool`                  | `value`  | Right-biased merge. `deep = True` merges nested objects recursively.                                                                                                                                                                                                      |
+| `aq.merge_all(values, deep = False)`                     | `values`, `bool`                          | `value`  | Folds `aq.merge(...)` across a non-empty list.                                                                                                                                                                                                                            |
+| `aq.drop_nulls(value, recursive = False)`                | `value`, `bool`                           | `value`  | Removes `null` object fields and array elements.                                                                                                                                                                                                                          |
+| `aq.sort_keys(value, recursive = False)`                 | `value`, `bool`                           | `value`  | Sorts object keys lexicographically.                                                                                                                                                                                                                                      |
+| `aq.get_path(value, path)`                               | `value`, `path`                           | `value`  | Missing paths and out-of-range indexes yield `null`.                                                                                                                                                                                                                      |
+| `aq.set_path(value, path, replacement)`                  | `value`, `path`, `value`                  | `value`  | Creates missing object/array structure as needed.                                                                                                                                                                                                                         |
+| `aq.delete_path(value, path)`                            | `value`, `path`                           | `value`  | Removes one path.                                                                                                                                                                                                                                                         |
+| `aq.delete_paths(value, paths)`                          | `value`, `paths`                          | `value`  | Removes many paths.                                                                                                                                                                                                                                                       |
+| `aq.pick_paths(value, paths)`                            | `value`, `paths`                          | `value`  | jq-style projection, including `null` for missing picked paths.                                                                                                                                                                                                           |
+| `aq.omit_paths(value, paths)`                            | `value`, `paths`                          | `value`  | Removes explicit path lists.                                                                                                                                                                                                                                              |
+| `aq.walk(value, function)`                               | `value`, `transform(value)`               | `value`  | Bottom-up recursive transform.                                                                                                                                                                                                                                            |
+| `aq.walk_paths(value, function)`                         | `value`, `transform(path, value)`         | `value`  | Like `aq.walk(...)`, but includes the current path.                                                                                                                                                                                                                       |
+| `aq.paths(value, leaves_only = False)`                   | `value`, `bool`                           | `paths`  | Stable depth-first traversal, excluding the root path.                                                                                                                                                                                                                    |
+| `aq.find_paths(value, function, leaves_only = False)`    | `value`, `predicate(path, value)`, `bool` | `paths`  | Returns the matching paths.                                                                                                                                                                                                                                               |
+| `aq.collect_paths(value, function, leaves_only = False)` | `value`, callback, `bool`                 | `values` | Returns callback results in traversal order.                                                                                                                                                                                                                              |
+| `aq.pick_where(value, function, leaves_only = False)`    | `value`, `predicate(path, value)`, `bool` | `value`  | Predicate-driven projection.                                                                                                                                                                                                                                              |
+| `aq.omit_where(value, function, leaves_only = False)`    | `value`, `predicate(path, value)`, `bool` | `value`  | Predicate-driven redaction.                                                                                                                                                                                                                                               |
+| `aq.clean_k8s_metadata(value)`                           | `value`                                   | `value`  | Keeps portable manifest metadata, currently `name`, `generateName`, `namespace`, `labels`, and `annotations`, while dropping live-object fields like `uid`, `resourceVersion`, `managedFields`, and `ownerReferences`. Applies at manifest scope and within `List.items`. |
 
 ### Text, Regex, URL, Hashing, and Release Helpers
 
 | Helper | Inputs | Returns | Notes |
-| --- | --- | --- | --- |
+| ------------------------------------------------------- | ---------------------------- | -------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
 | `aq.regex_is_match(pattern, text)` | `string`, `string` | `bool` | Built on Rust `regex`. |
-| `aq.regex_find(pattern, text)` | `string`, `string` | `string | None` | First match only. |
+| `aq.regex_find(pattern, text)` | `string`, `string` | `string        | None` | First match only. |
 | `aq.regex_find_all(pattern, text)` | `string`, `string` | `list[string]` | Every match in order. |
-| `aq.regex_capture(pattern, text)` | `string`, `string` | `dict | None` | Returns `{match, groups, named}` for the first capture match. |
+| `aq.regex_capture(pattern, text)` | `string`, `string` | `dict          | None` | Returns `{match, groups, named}` for the first capture match. |
 | `aq.regex_capture_all(pattern, text)` | `string`, `string` | `list[dict]` | Capture metadata for every match. |
 | `aq.regex_split(pattern, text)` | `string`, `string` | `list[string]` | Splits text by regex pattern. |
 | `aq.regex_replace(pattern, replacement, text)` | `string`, `string`, `string` | `string` | First replacement only. |
@@ -312,7 +312,7 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-file` mode, relative `aq.read*` paths and `load("...")` resolve against the script file directory. Inline `--starlark` mode resolves them against the current working directory.
 
 | Helper | Inputs | Returns | Notes |
-| --- | --- | --- | --- |
+| ----------------------------------------------------------------------- | -------------------------------------------- | -------------- | ------------------------------------------------------------------------------------- | ---------------------------- |
 | `aq.base_dir()` | none | `string` | Current base directory for relative filesystem operations. |
 | `aq.resolve_path(path)` | `string` | `string` | Lexically resolves against the current base directory. |
 | `aq.relative_path(path, start = ".")` | `string`, `string` | `string` | Lexical relative path helper. |
@@ -342,7 +342,7 @@ These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-fil
 | `aq.write_all(path, values, format, compact = False, parents = False)` | `string`, `values`, `string`, `bool`, `bool` | `int` | Atomically writes a multi-result rendering. |
 | `aq.write_batch(entries, format, compact = False, parents = False)` | `list[dict]`, `string`, `bool`, `bool` | `list[dict]` | Writes `[{path, value}]` and returns `[{path, bytes}]`. |
 | `aq.write_batch_all(entries, format, compact = False, parents = False)` | `list[dict]`, `string`, `bool`, `bool` | `list[dict]` | Writes `[{path, values}]` and returns `[{path, bytes}]`. |
-| `aq.stat(path)` | `string` | `dict | None` | Basic metadata for one path. |
+| `aq.stat(path)` | `string` | `dict          | None` | Basic metadata for one path. |
 | `aq.copy(source, destination, overwrite = False)` | `string`, `string`, `bool` | `int` | Copies one file and returns the copied byte count. |
 | `aq.rename(source, destination, overwrite = False)` | `string`, `string`, `bool` | `string` | Renames or moves a path and returns the resolved destination. |
 | `aq.remove(path, recursive = False, missing_ok = False)` | `string`, `bool`, `bool` | `bool` | Removes a file or directory. |
@@ -353,8 +353,8 @@ These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-fil
 These stay gated behind explicit flags even though `dir(aq)` will still show the names.
 
 | Helper | Requires | Inputs | Returns | Notes |
-| --- | --- | --- | --- | --- |
-| `aq.env(name)` | `--starlark-environment` | `string` | `string | None` | Reads one environment variable. |
+| --------------------- | ------------------------ | -------- | ---------- | ---------------------------------------------------------- | ------------------------------- |
+| `aq.env(name)` | `--starlark-environment` | `string` | `string    | None` | Reads one environment variable. |
 | `aq.timestamp()` | `--starlark-time` | none | `datetime` | Current UTC datetime. |
 | `aq.now()` | `--starlark-time` | none | `datetime` | Alias-style current UTC datetime helper. |
 | `aq.today()` | `--starlark-time` | none | `date` | Current UTC date. |
@@ -482,7 +482,7 @@ printf '%s\n' '{"metadata":{"labels":{"tier":"backend ","name":" api "}},"items"
 ```
 
 ```json
-{"metadata":{"labels":{"tier":"BACKEND","name":"api"}},"items":["one",2]}
+{ "metadata": { "labels": { "tier": "BACKEND", "name": "api" } }, "items": ["one", 2] }
 ```
 
 Generate a TOML config with no input:

@@ -432,7 +432,9 @@ def main() -> int:
     ensure_aq_binary(repo_root, aq_binary)
     jq_binary = Path(args.jq_binary)
     if not jq_binary.is_absolute():
-        jq_binary = (repo_root / jq_binary).resolve() if "/" in args.jq_binary else jq_binary
+        jq_binary = (
+            (repo_root / jq_binary).resolve() if "/" in args.jq_binary else jq_binary
+        )
 
     source_urls = args.source_urls or DEFAULT_SOURCES
     harvested_cases: list[UpstreamCase] = []

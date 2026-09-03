@@ -1,15 +1,16 @@
 { pkgs ? import
     (fetchTarball {
-      name = "jpetrucciani-2026-04-01";
-      url = "https://github.com/jpetrucciani/nix/archive/9a3a8de1ca81970ebf64c773c3ca9aa0301d7c90.tar.gz";
-      sha256 = "0gxfdzrwz9bb42byinwsjhmi72yifimhypjbv9v9g6haxza46l5y";
+      # nixup: pin=jpetrucciani/nix;
+      name = "jpetrucciani-2026-09-02";
+      url = "https://github.com/jpetrucciani/nix/archive/c073f6d6ac29dd202922c1bb2a30c3e98d1a4651.tar.gz";
+      sha256 = "1x56bqny3piffivylgqjd5hdgbmcmqmg06l9pi8nfnnynzprb8zr";
     })
     { overlays = [ rustOverlay ]; }
 , rustOverlay ? import
     (fetchTarball {
-      name = "oxalica-2026-04-01";
-      url = "https://github.com/oxalica/rust-overlay/archive/e8046c1d9ccadd497c2344d8fa49dab62f22f7be.tar.gz";
-      sha256 = "0371f7g0sans86jbx4pkvcdmzn46fyk63mln7g8vzmjchgmfvync";
+      name = "oxalica-2026-08-13";
+      url = "https://github.com/oxalica/rust-overlay/archive/892c035d7c2ff75acd5da10424a47ab454e1f3dc.tar.gz";
+      sha256 = "12c31q5mi3391yfjma808nhy6sliynyf68wviqch5ni0fv86m618";
     })
 }:
 let

@@ -39,6 +39,9 @@ aq -f yaml -o json '.services[].port' compose.yaml
 aq -o table '.items[] | {name, status, owner}' data.json
 aq --stream 'select(.status >= 500)' logs.jsonl
 aq --in-place '.version = "2.0"' config.toml
+aq --slurp '.[0] + .[1]' base.yaml overlay.yaml
+aq --slurp '.[0] * .[1]' base.yaml overlay.yaml
+aq --slurp 'merge_all(true)' base.yaml env.yaml local.yaml
 ```
 
 ## Where to go next
