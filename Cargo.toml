@@ -1,6 +1,6 @@
 [package]
 name = "aq"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "jq-compatible query tool for JSON, JSONL, YAML, TOML, CSV, and TSV, with Starlark scripting"
 license = "MIT"

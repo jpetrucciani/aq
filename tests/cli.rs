@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -106,22 +107,21 @@ fn run_aq_with_env_in_dir(
     child.wait_with_output().expect("aq should exit")
 }
 
+static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn temp_path(name: &str) -> PathBuf {
+    let unique = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("aq-{}-{unique}-{name}", std::process::id()))
+}
+
 fn temp_file(name: &str, contents: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time should move forward")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("aq-{unique}-{name}"));
+    let path = temp_path(name);
     fs::write(&path, contents).expect("temp file should write");
     path
 }
 
 fn temp_dir(name: &str) -> PathBuf {
-    let unique = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("time should move forward")
-        .as_nanos();
-    let path = std::env::temp_dir().join(format!("aq-{unique}-{name}"));
+    let path = temp_path(name);
     fs::create_dir_all(&path).expect("temp dir should create");
     path
 }
