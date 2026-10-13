@@ -1,12 +1,18 @@
+use std::borrow::Cow;
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::ser::{Error as _, SerializeMap, SerializeSeq};
+use serde::{Serialize, Serializer};
 
 use crate::error::AqError;
-use crate::value::{parse_json_str, Value};
+use crate::value::{
+    integral_float, parse_json_documents, parse_json_str, render_json_float, JsonDocumentReader,
+    Value, JSON_DEPTH_LIMIT_MESSAGE,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
@@ -70,6 +76,8 @@ impl fmt::Display for TabularCoercion {
 pub struct InputDocument {
     pub value: Value,
     pub format: Format,
+    /// File the document was read from; `None` for stdin and synthesized inputs.
+    pub source: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +89,10 @@ pub enum OutputTerminator {
 }
 
 impl OutputTerminator {
+    pub(crate) fn as_bytes(self) -> &'static [u8] {
+        self.as_str().as_bytes()
+    }
+
     fn as_str(self) -> &'static str {
         match self {
             OutputTerminator::Newline => "\n",
@@ -109,8 +121,11 @@ pub struct RenderOptions {
     pub terminator: OutputTerminator,
     pub sort_keys: bool,
     pub json_indent: JsonIndent,
+    /// jq's `-a`: escape every non-ASCII character in JSON strings.
+    pub ascii_output: bool,
 }
 
+#[cfg(feature = "starlark")]
 pub fn read_path(
     path: &Path,
     override_format: Option<Format>,
@@ -144,23 +159,336 @@ pub fn read_path_with_tabular_coercion(
     )
 }
 
-pub fn read_stdin_with_tabular_coercion(
+/// The documents in one input. JSON and JSONL are parsed one value at a time
+/// as they are read, so evaluation can start before the whole input is parsed;
+/// other formats are parsed up front.
+pub struct DocumentReader {
+    /// `None` when the input holds no documents.
+    format: Option<Format>,
+    source: Option<String>,
+    peeked: Option<(Value, usize)>,
+    documents: Documents,
+}
+
+enum Documents {
+    /// Parsed up front; each carries the length of the whole input.
+    Parsed(std::vec::IntoIter<InputDocument>, usize),
+    Json(JsonDocumentReader),
+    /// Lines `offset..end` of `text`, shared so the input can be split into
+    /// chunks that are read independently.
+    Jsonl {
+        text: Arc<String>,
+        offset: usize,
+        end: usize,
+        line_number: usize,
+    },
+}
+
+impl Documents {
+    fn next_value(&mut self) -> Option<Result<(Value, usize), AqError>> {
+        match self {
+            Documents::Parsed(documents, input_len) => documents
+                .next()
+                .map(|document| Ok((document.value, *input_len))),
+            Documents::Json(reader) => reader.next_value().map(|parsed| {
+                parsed.map_err(|message| AqError::ParseInput {
+                    format: "json",
+                    message,
+                })
+            }),
+            Documents::Jsonl {
+                text,
+                offset,
+                end: chunk_end,
+                line_number,
+            } => loop {
+                if *offset >= *chunk_end {
+                    return None;
+                }
+                let start = *offset;
+                let end = text[start..*chunk_end]
+                    .find('\n')
+                    .map_or(*chunk_end, |index| start + index);
+                *offset = end + 1;
+                *line_number += 1;
+                let line = text[start..end].trim();
+                if line.is_empty() {
+                    continue;
+                }
+                return Some(
+                    parse_json_str(line)
+                        .map(|value| (value, end - start))
+                        .map_err(|error| AqError::ParseInput {
+                            format: "jsonl",
+                            message: format!("line {line_number}: {error}"),
+                        }),
+                );
+            },
+        }
+    }
+
+    fn into_text(self) -> Option<String> {
+        match self {
+            Documents::Parsed(..) => None,
+            Documents::Json(reader) => Some(reader.into_text()),
+            Documents::Jsonl { text, .. } => {
+                Some(Arc::try_unwrap(text).unwrap_or_else(|text| (*text).clone()))
+            }
+        }
+    }
+}
+
+impl DocumentReader {
+    pub fn open_path(
+        path: &Path,
+        override_format: Option<Format>,
+        raw_input: bool,
+        detect_conflicts: DetectConflictPolicy,
+        tabular_coercion: TabularCoercion,
+    ) -> Result<Self, AqError> {
+        let bytes = fs::read(path).map_err(|error| AqError::io(Some(path.to_path_buf()), error))?;
+        let mut reader = Self::open(
+            Some(path),
+            bytes,
+            override_format,
+            raw_input,
+            detect_conflicts,
+            tabular_coercion,
+        )?;
+        reader.source = Some(path.display().to_string());
+        Ok(reader)
+    }
+
+    pub fn open_stdin(
+        override_format: Option<Format>,
+        raw_input: bool,
+        detect_conflicts: DetectConflictPolicy,
+        tabular_coercion: TabularCoercion,
+    ) -> Result<Self, AqError> {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
+            .map_err(|error| AqError::io(None, error))?;
+        if bytes.is_empty() {
+            return Ok(Self {
+                format: None,
+                source: None,
+                peeked: None,
+                documents: Documents::Parsed(Vec::new().into_iter(), 0),
+            });
+        }
+        let mut reader = Self::open(
+            None,
+            bytes,
+            override_format,
+            raw_input,
+            detect_conflicts,
+            tabular_coercion,
+        )?;
+        // jq names stdin this way in `input_filename`.
+        reader.source = Some("<stdin>".to_string());
+        Ok(reader)
+    }
+
+    fn open(
+        path: Option<&Path>,
+        bytes: Vec<u8>,
+        override_format: Option<Format>,
+        raw_input: bool,
+        detect_conflicts: DetectConflictPolicy,
+        tabular_coercion: TabularCoercion,
+    ) -> Result<Self, AqError> {
+        let mut bytes = bytes;
+        if !raw_input {
+            if let Some(format) = streaming_format(path, &bytes, override_format, detect_conflicts)
+            {
+                match Self::open_streaming(bytes, format)? {
+                    Ok(reader) => return Ok(reader),
+                    Err(unread) => bytes = unread,
+                }
+            }
+        }
+        let input_len = bytes.len();
+        let documents = read_bytes(
+            path.map(Path::to_path_buf),
+            &bytes,
+            override_format,
+            raw_input,
+            detect_conflicts,
+            tabular_coercion,
+        )?;
+        Ok(Self {
+            format: documents.first().map(|document| document.format),
+            source: None,
+            peeked: None,
+            documents: Documents::Parsed(documents.into_iter(), input_len),
+        })
+    }
+
+    /// Starts reading `bytes` as `format`. Hands the bytes back when the first
+    /// value does not parse, so the caller can fall back to whole-input
+    /// detection and its error messages.
+    fn open_streaming(bytes: Vec<u8>, format: Format) -> Result<Result<Self, Vec<u8>>, AqError> {
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(error) => return Ok(Err(error.into_bytes())),
+        };
+        let bom_len = text.len() - strip_utf8_bom(&text).len();
+        let mut documents = match format {
+            Format::Jsonl => Documents::Jsonl {
+                end: text.len(),
+                text: Arc::new(text),
+                offset: bom_len,
+                line_number: 0,
+            },
+            _ => {
+                let mut text = text;
+                text.drain(..bom_len);
+                Documents::Json(JsonDocumentReader::new(text))
+            }
+        };
+        match documents.next_value() {
+            Some(Ok(first)) => Ok(Ok(Self {
+                format: Some(format),
+                source: None,
+                peeked: Some(first),
+                documents,
+            })),
+            None => Ok(Ok(Self {
+                format: None,
+                source: None,
+                peeked: None,
+                documents,
+            })),
+            // Too deep is a JSON error, not a sign the input is another format.
+            Some(Err(AqError::ParseInput { message, .. }))
+                if message.starts_with(JSON_DEPTH_LIMIT_MESSAGE) =>
+            {
+                Err(AqError::ParseInput {
+                    format: "json",
+                    message,
+                })
+            }
+            Some(Err(_)) => Ok(Err(documents
+                .into_text()
+                .map(String::into_bytes)
+                .unwrap_or_default())),
+        }
+    }
+
+    /// The input's format, or `None` when it holds no documents.
+    pub fn format(&self) -> Option<Format> {
+        self.format
+    }
+
+    pub fn source(&self) -> Option<&str> {
+        self.source.as_deref()
+    }
+
+    /// Whether this is JSONL input that `split_jsonl` can divide.
+    pub fn is_jsonl(&self) -> bool {
+        matches!(self.documents, Documents::Jsonl { .. })
+    }
+
+    /// The bytes of input not yet read.
+    pub fn remaining_len(&self) -> usize {
+        match &self.documents {
+            Documents::Jsonl { offset, end, .. } => end.saturating_sub(*offset),
+            Documents::Json(_) | Documents::Parsed(..) => 0,
+        }
+    }
+
+    /// Splits JSONL input into readers over runs of whole lines of about
+    /// `chunk_len` bytes, which together yield what this reader would, in
+    /// order. Other inputs come back as a single reader.
+    pub fn split_jsonl(self, chunk_len: usize) -> Vec<DocumentReader> {
+        let Documents::Jsonl {
+            text,
+            offset,
+            end,
+            line_number,
+        } = self.documents
+        else {
+            return vec![self];
+        };
+        let mut readers = Vec::new();
+        let mut start = offset;
+        let mut first_line = line_number;
+        let mut peeked = self.peeked;
+        while start < end || peeked.is_some() {
+            let target = start.saturating_add(chunk_len.max(1)).min(end);
+            let chunk_end = match text[target..end].find('\n') {
+                Some(index) if target < end => target + index + 1,
+                _ => end,
+            };
+            readers.push(DocumentReader {
+                format: self.format,
+                source: self.source.clone(),
+                peeked: peeked.take(),
+                documents: Documents::Jsonl {
+                    text: Arc::clone(&text),
+                    offset: start,
+                    end: chunk_end,
+                    line_number: first_line,
+                },
+            });
+            first_line += text[start..chunk_end]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count();
+            start = chunk_end;
+        }
+        readers
+    }
+}
+
+impl Iterator for DocumentReader {
+    /// A document and the length of the source text it was parsed from.
+    type Item = Result<(Value, usize), AqError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(peeked) = self.peeked.take() {
+            return Some(Ok(peeked));
+        }
+        self.documents.next_value()
+    }
+}
+
+/// Picks JSON or JSONL for inputs that can be read one value at a time:
+/// forced formats, `.json`/`.jsonl` files, and unnamed input that opens with
+/// `{` or `[` and has no YAML `---` document marker. Everything else goes
+/// through whole-input detection.
+fn streaming_format(
+    path: Option<&Path>,
+    bytes: &[u8],
     override_format: Option<Format>,
-    raw_input: bool,
     detect_conflicts: DetectConflictPolicy,
-    tabular_coercion: TabularCoercion,
-) -> Result<Vec<InputDocument>, AqError> {
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-        .map_err(|error| AqError::io(None, error))?;
-    read_bytes(
-        None,
-        &bytes,
-        override_format,
-        raw_input,
-        detect_conflicts,
-        tabular_coercion,
-    )
+) -> Option<Format> {
+    if let Some(format) = override_format {
+        return matches!(format, Format::Json | Format::Jsonl).then_some(format);
+    }
+    match detect_format_from_extension(path) {
+        Some(format) if detect_conflicts != DetectConflictPolicy::Sniff => {
+            matches!(format, Format::Json | Format::Jsonl).then_some(format)
+        }
+        Some(_) => None,
+        None => {
+            let text = std::str::from_utf8(bytes).ok()?;
+            let text = strip_utf8_bom(text);
+            let yaml_document_marker = |line: &str| line == "---" || line.starts_with("--- ");
+            if !text
+                .trim_start_matches(|ch: char| ch.is_whitespace() || ch == '\u{1e}')
+                .starts_with(['{', '['])
+                || text.lines().map(str::trim_end).any(yaml_document_marker)
+            {
+                return None;
+            }
+            Some(if looks_like_jsonl(text) {
+                Format::Jsonl
+            } else {
+                Format::Json
+            })
+        }
+    }
 }
 
 pub fn render(values: &[Value], format: Format, options: RenderOptions) -> Result<String, AqError> {
@@ -170,24 +498,18 @@ pub fn render(values: &[Value], format: Format, options: RenderOptions) -> Resul
     render_non_raw(values, format, options)
 }
 
+#[cfg(any(test, feature = "starlark"))]
 pub fn parse_text(input: &str, format: Format) -> Result<Vec<Value>, AqError> {
     parse_text_with_tabular_coercion(input, format, TabularCoercion::Strings)
 }
 
+#[cfg(any(test, feature = "starlark"))]
 pub fn parse_text_with_tabular_coercion(
     input: &str,
     format: Format,
     tabular_coercion: TabularCoercion,
 ) -> Result<Vec<Value>, AqError> {
-    read_bytes(
-        None,
-        input.as_bytes(),
-        Some(format),
-        false,
-        DetectConflictPolicy::WarnFallback,
-        tabular_coercion,
-    )
-    .map(|documents| {
+    parse_documents(input, format, tabular_coercion).map(|documents| {
         documents
             .into_iter()
             .map(|document| document.value)
@@ -212,7 +534,7 @@ pub fn detect_format_for_input(
     input: &str,
     detect_conflicts: DetectConflictPolicy,
 ) -> Format {
-    resolve_detected_format(path, strip_utf8_bom(input), detect_conflicts)
+    resolve_detected_format(path, input, detect_conflicts, TabularCoercion::Strings).0
 }
 
 pub fn detect_format_from_path(path: &Path) -> Option<Format> {
@@ -227,7 +549,7 @@ fn read_bytes(
     detect_conflicts: DetectConflictPolicy,
     tabular_coercion: TabularCoercion,
 ) -> Result<Vec<InputDocument>, AqError> {
-    let input = String::from_utf8(bytes.to_vec())
+    let input = std::str::from_utf8(bytes)
         .map_err(|error| AqError::message(format!("input is not valid UTF-8: {error}")))?;
 
     if raw_input {
@@ -236,51 +558,62 @@ fn read_bytes(
             .map(|line| InputDocument {
                 value: Value::String(line.to_string()),
                 format: Format::Json,
+                source: None,
             })
             .collect());
     }
 
-    let resolved_format = if let Some(format) = override_format {
-        format
-    } else {
-        resolve_detected_format(path.as_deref(), &input, detect_conflicts)
+    let Some(format) = override_format else {
+        let (format, parsed) =
+            resolve_detected_format(path.as_deref(), input, detect_conflicts, tabular_coercion);
+        return match parsed {
+            Some(documents) => Ok(documents),
+            None => parse_documents(input, format, tabular_coercion),
+        };
     };
-
-    let documents = parse_documents(&input, resolved_format, tabular_coercion)?;
-
-    Ok(documents
-        .into_iter()
-        .map(|value| InputDocument {
-            value,
-            format: resolved_format,
-        })
-        .collect())
+    parse_documents(input, format, tabular_coercion)
 }
 
+/// Resolves the input format from the path extension and content sniffing, returning the
+/// parsed documents when resolution already had to parse them.
 fn resolve_detected_format(
     path: Option<&Path>,
     input: &str,
     detect_conflicts: DetectConflictPolicy,
-) -> Format {
+    tabular_coercion: TabularCoercion,
+) -> (Format, Option<Vec<InputDocument>>) {
     let input = strip_utf8_bom(input);
     let extension = detect_format_from_extension(path);
-    let sniffed = sniff_format(input);
-    match (extension, detect_conflicts) {
-        (Some(extension), DetectConflictPolicy::WarnFallback) => {
-            if let Some(sniffed) =
-                sniffed.filter(|sniffed| formats_conflict(extension, *sniffed, input))
-            {
-                eprintln!("warning: detected content as {sniffed}, falling back from {extension}");
-                sniffed
-            } else {
-                extension
+    let Some(extension) = extension else {
+        return match sniff_format(input) {
+            Some(sniffed) => sniffed.into_resolved(),
+            None => (Format::Yaml, None),
+        };
+    };
+
+    match detect_conflicts {
+        DetectConflictPolicy::Extension => (extension, None),
+        DetectConflictPolicy::WarnFallback => {
+            if let Ok(documents) = parse_documents(input, extension, tabular_coercion) {
+                return (extension, Some(documents));
+            }
+            match sniff_format(input) {
+                Some(sniffed) if sniffed.format != extension => {
+                    eprintln!(
+                        "warning: detected content as {}, falling back from {extension}",
+                        sniffed.format
+                    );
+                    sniffed.into_resolved()
+                }
+                _ => (extension, None),
             }
         }
-        (Some(extension), DetectConflictPolicy::Extension) => extension,
-        (Some(extension), DetectConflictPolicy::Sniff) => sniffed
-            .filter(|sniffed| formats_conflict(extension, *sniffed, input))
-            .unwrap_or(extension),
-        (None, _) => sniffed.unwrap_or(Format::Yaml),
+        DetectConflictPolicy::Sniff => match sniff_format(input) {
+            Some(sniffed) if formats_conflict(extension, sniffed.format, input) => {
+                sniffed.into_resolved()
+            }
+            _ => (extension, None),
+        },
     }
 }
 
@@ -310,16 +643,13 @@ fn parse_documents(
     input: &str,
     format: Format,
     tabular_coercion: TabularCoercion,
-) -> Result<Vec<Value>, AqError> {
+) -> Result<Vec<InputDocument>, AqError> {
     let input = strip_utf8_bom(input);
-    match format {
-        Format::Json => {
-            let value = parse_json_str(input).map_err(|error| AqError::ParseInput {
-                format: "json",
-                message: error,
-            })?;
-            Ok(vec![value])
-        }
+    let values = match format {
+        Format::Json => parse_json_documents(input).map_err(|error| AqError::ParseInput {
+            format: "json",
+            message: error,
+        }),
         Format::Jsonl => {
             let mut documents = Vec::new();
             for (line_number, line) in input.lines().enumerate() {
@@ -331,9 +661,13 @@ fn parse_documents(
                     format: "jsonl",
                     message: format!("line {}: {}", line_number + 1, error),
                 })?;
-                documents.push(value);
+                documents.push(InputDocument {
+                    value,
+                    format,
+                    source: None,
+                });
             }
-            Ok(documents)
+            return Ok(documents);
         }
         Format::Toml => {
             let value =
@@ -350,7 +684,15 @@ fn parse_documents(
             format: "table",
             message: "table is an output-only format".to_string(),
         }),
-    }
+    }?;
+    Ok(values
+        .into_iter()
+        .map(|value| InputDocument {
+            value,
+            format,
+            source: None,
+        })
+        .collect())
 }
 
 fn strip_utf8_bom(input: &str) -> &str {
@@ -372,45 +714,78 @@ fn detect_format_from_extension(path: Option<&Path>) -> Option<Format> {
     }
 }
 
-fn sniff_format(input: &str) -> Option<Format> {
-    let trimmed = input.trim_start();
-    if trimmed.trim().is_empty() {
-        return None;
-    }
-    let non_empty_lines: Vec<&str> = input
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .collect();
-    if non_empty_lines.len() > 1
-        && non_empty_lines
-            .iter()
-            .all(|line| line.starts_with('{') || line.starts_with('['))
-    {
-        return Some(Format::Jsonl);
+struct SniffedFormat {
+    format: Format,
+    json: Option<Vec<Value>>,
+}
+
+impl SniffedFormat {
+    fn new(format: Format) -> Self {
+        Self { format, json: None }
     }
 
-    if (trimmed.starts_with('{') || trimmed.starts_with('[')) && parse_json_str(trimmed).is_ok() {
-        return Some(Format::Json);
+    fn into_resolved(self) -> (Format, Option<Vec<InputDocument>>) {
+        let format = self.format;
+        let documents = self.json.map(|values| {
+            values
+                .into_iter()
+                .map(|value| InputDocument {
+                    value,
+                    format,
+                    source: None,
+                })
+                .collect()
+        });
+        (format, documents)
+    }
+}
+
+fn sniff_format(input: &str) -> Option<SniffedFormat> {
+    if input.trim().is_empty() {
+        return None;
+    }
+    if looks_like_jsonl(input) {
+        return Some(SniffedFormat::new(Format::Jsonl));
+    }
+
+    if let Ok(values) = parse_json_documents(input) {
+        return Some(SniffedFormat {
+            format: Format::Json,
+            json: Some(values),
+        });
     }
 
     if toml::from_str::<toml::Value>(input).is_ok() {
-        return Some(Format::Toml);
+        return Some(SniffedFormat::new(Format::Toml));
     }
 
     if looks_like_tsv(input) {
-        return Some(Format::Tsv);
+        return Some(SniffedFormat::new(Format::Tsv));
     }
 
     if looks_like_csv(input) {
-        return Some(Format::Csv);
+        return Some(SniffedFormat::new(Format::Csv));
     }
 
     if looks_like_yaml(input) {
-        return Some(Format::Yaml);
+        return Some(SniffedFormat::new(Format::Yaml));
     }
 
     None
+}
+
+/// Two or more non-empty lines, each starting a JSON object or array.
+fn looks_like_jsonl(input: &str) -> bool {
+    let mut non_empty_lines = input.lines().map(str::trim).filter(|line| !line.is_empty());
+    let starts_json_record = |line: &str| line.starts_with('{') || line.starts_with('[');
+    match (non_empty_lines.next(), non_empty_lines.next()) {
+        (Some(first), Some(second)) => {
+            starts_json_record(first)
+                && starts_json_record(second)
+                && non_empty_lines.all(starts_json_record)
+        }
+        _ => false,
+    }
 }
 
 fn render_non_raw(
@@ -420,20 +795,8 @@ fn render_non_raw(
 ) -> Result<String, AqError> {
     let mut out = String::new();
     match format {
-        Format::Json => {
-            for value in values {
-                let rendered = render_json_value(value, options)?;
-                out.push_str(&rendered);
-                out.push('\n');
-            }
-        }
-        Format::Jsonl => {
-            for value in values {
-                let rendered = render_jsonl_value(value, options)?;
-                out.push_str(&rendered);
-                out.push('\n');
-            }
-        }
+        Format::Json => return render_json_values(values, options, false),
+        Format::Jsonl => return render_json_values(values, options, true),
         Format::Toml => {
             if values.len() != 1 {
                 return Err(AqError::OutputShape {
@@ -481,11 +844,23 @@ fn render_non_raw(
 }
 
 fn render_raw(values: &[Value], format: Format, options: RenderOptions) -> Result<String, AqError> {
-    if matches!(format, Format::Table) {
-        return Err(AqError::message(
-            "table output does not support --raw-output, --raw-output0, or --join-output",
-        ));
-    }
+    let render_value: fn(&Value, RenderOptions) -> Result<String, AqError> = match format {
+        Format::Json => render_json_value,
+        Format::Jsonl => render_jsonl_value,
+        Format::Toml => |value, options| {
+            render_toml_value(&prepare_output_value(value, options.sort_keys), options)
+        },
+        Format::Yaml => {
+            |value, options| render_yaml_value(&prepare_output_value(value, options.sort_keys))
+        }
+        Format::Csv => |value, _| render_csv_row(value),
+        Format::Tsv => |value, _| render_tsv_row(value),
+        Format::Table => {
+            return Err(AqError::message(
+                "table output does not support --raw-output, --raw-output0, or --join-output",
+            ))
+        }
+    };
 
     let mut out = String::new();
     for value in values {
@@ -497,18 +872,7 @@ fn render_raw(values: &[Value], format: Format, options: RenderOptions) -> Resul
             }
             out.push_str(&value);
         } else {
-            let rendered = match format {
-                Format::Json => render_json_value(value, options)?,
-                Format::Jsonl => render_jsonl_value(value, options)?,
-                Format::Toml => {
-                    render_toml_value(&prepare_output_value(value, options.sort_keys), options)?
-                }
-                Format::Yaml => render_yaml_value(&prepare_output_value(value, options.sort_keys))?,
-                Format::Csv => render_csv_row(value)?,
-                Format::Tsv => render_tsv_row(value)?,
-                Format::Table => unreachable!("table output is rejected above"),
-            };
-            out.push_str(&rendered);
+            out.push_str(&render_value(value, options)?);
         }
         out.push_str(options.terminator.as_str());
     }
@@ -516,23 +880,213 @@ fn render_raw(values: &[Value], format: Format, options: RenderOptions) -> Resul
 }
 
 fn render_json_value(value: &Value, options: RenderOptions) -> Result<String, AqError> {
-    let json = prepare_output_value(value, options.sort_keys).to_json()?;
-    if options.compact {
-        return serde_json::to_string(&json)
-            .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()));
-    }
-
-    let indent_bytes = match options.json_indent {
-        JsonIndent::Spaces(width) => vec![b' '; usize::from(width)],
-        JsonIndent::Tab => vec![b'\t'],
-    };
-    serialize_json_with_formatter(&json, &indent_bytes)
+    let mut out = Vec::new();
+    append_json_value(&mut out, value, options, false)?;
+    String::from_utf8(out).map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
 }
 
 fn render_jsonl_value(value: &Value, options: RenderOptions) -> Result<String, AqError> {
-    let json = prepare_output_value(value, options.sort_keys).to_json()?;
-    serde_json::to_string(&json)
-        .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
+    let mut out = Vec::new();
+    append_json_value(&mut out, value, options, true)?;
+    String::from_utf8(out).map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
+}
+
+fn render_json_values(
+    values: &[Value],
+    options: RenderOptions,
+    compact: bool,
+) -> Result<String, AqError> {
+    let mut out = Vec::new();
+    for value in values {
+        append_json_value(&mut out, value, options, compact)?;
+        out.push(b'\n');
+    }
+    String::from_utf8(out).map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
+}
+
+/// Appends one JSON result line (`compact` for JSONL) to `out`.
+pub(crate) fn append_json_line(
+    out: &mut Vec<u8>,
+    value: &Value,
+    options: RenderOptions,
+    compact: bool,
+) -> Result<(), AqError> {
+    append_json_value(out, value, options, compact)?;
+    out.push(b'\n');
+    Ok(())
+}
+
+fn append_json_value(
+    out: &mut Vec<u8>,
+    value: &Value,
+    options: RenderOptions,
+    compact: bool,
+) -> Result<(), AqError> {
+    let prepared = prepare_output_value(value, options.sort_keys);
+    let json = JsonOutput(&prepared);
+    let result = if compact || options.compact {
+        let formatter = JqFormatter {
+            inner: serde_json::ser::CompactFormatter,
+            ascii: options.ascii_output,
+        };
+        json.serialize(&mut serde_json::Serializer::with_formatter(out, formatter))
+    } else {
+        let indent_bytes = match options.json_indent {
+            JsonIndent::Spaces(width) => vec![b' '; usize::from(width)],
+            JsonIndent::Tab => vec![b'\t'],
+        };
+        let formatter = JqFormatter {
+            inner: serde_json::ser::PrettyFormatter::with_indent(&indent_bytes),
+            ascii: options.ascii_output,
+        };
+        json.serialize(&mut serde_json::Serializer::with_formatter(out, formatter))
+    };
+    result.map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
+}
+
+/// serde_json's formatting, plus jq's escaping of DEL (U+007F) in strings
+/// (and of all non-ASCII with `ascii`) and its `-0` for negative zero.
+struct JqFormatter<F> {
+    inner: F,
+    ascii: bool,
+}
+
+impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for JqFormatter<F> {
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        if value == 0.0 && value.is_sign_negative() {
+            return writer.write_all(b"-0");
+        }
+        self.inner.write_f64(writer, value)
+    }
+
+    fn write_string_fragment<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        fragment: &str,
+    ) -> std::io::Result<()> {
+        let mut start = 0;
+        for (index, ch) in fragment.char_indices() {
+            if ch != '\u{7f}' && (ch.is_ascii() || !self.ascii) {
+                continue;
+            }
+            writer.write_all(&fragment.as_bytes()[start..index])?;
+            let mut units = [0u16; 2];
+            for unit in ch.encode_utf16(&mut units) {
+                write!(writer, "\\u{unit:04x}")?;
+            }
+            start = index + ch.len_utf8();
+        }
+        writer.write_all(&fragment.as_bytes()[start..])
+    }
+
+    fn begin_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.inner.begin_array(writer)
+    }
+
+    fn end_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.inner.end_array(writer)
+    }
+
+    fn begin_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        self.inner.begin_array_value(writer, first)
+    }
+
+    fn end_array_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.inner.end_array_value(writer)
+    }
+
+    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.inner.begin_object(writer)
+    }
+
+    fn end_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
+        self.inner.end_object(writer)
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        self.inner.begin_object_key(writer, first)
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.inner.begin_object_value(writer)
+    }
+
+    fn end_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        writer: &mut W,
+    ) -> std::io::Result<()> {
+        self.inner.end_object_value(writer)
+    }
+}
+
+struct JsonOutput<'a>(&'a Value);
+
+impl Serialize for JsonOutput<'_> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        match self.0 {
+            Value::Null => serializer.serialize_unit(),
+            Value::Bool(value) => serializer.serialize_bool(*value),
+            Value::Integer(value) => serializer.serialize_i64(*value),
+            // The rendered text is already a valid JSON number; parsing it
+            // into a `Number` would lowercase `1E-7` and turn `-0` into `0`.
+            Value::Decimal(value) => {
+                serde_json::Number::from_string_unchecked(value.rendered().to_string())
+                    .serialize(serializer)
+            }
+            Value::Float(value) if value.is_finite() => match integral_float(*value) {
+                Some(integer) => serializer.serialize_i64(integer),
+                None => serializer.serialize_f64(*value),
+            },
+            Value::Float(value) if value.is_nan() => serializer.serialize_unit(),
+            Value::Float(value) => render_json_float(*value)
+                .parse::<serde_json::Number>()
+                .map_err(S::Error::custom)?
+                .serialize(serializer),
+            Value::String(value) => serializer.serialize_str(value),
+            Value::Array(values) => {
+                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
+                for value in values.iter() {
+                    sequence.serialize_element(&JsonOutput(value))?;
+                }
+                sequence.end()
+            }
+            Value::Object(values) => {
+                let mut map = serializer.serialize_map(Some(values.len()))?;
+                for (key, value) in values.iter() {
+                    map.serialize_entry(key, &JsonOutput(value))?;
+                }
+                map.end()
+            }
+            Value::Bytes(value) => value.serialize(serializer),
+            Value::DateTime(_) | Value::Date(_) => self
+                .0
+                .rendered_string()
+                .ok_or_else(|| S::Error::custom("failed to render string-like value"))?
+                .serialize(serializer),
+            Value::Tagged { value, .. } => JsonOutput(value).serialize(serializer),
+        }
+    }
 }
 
 fn render_toml_value(value: &Value, options: RenderOptions) -> Result<String, AqError> {
@@ -563,24 +1117,12 @@ fn render_yaml_value(value: &Value) -> Result<String, AqError> {
         .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
 }
 
-fn prepare_output_value(value: &Value, sort_keys: bool) -> Value {
+fn prepare_output_value(value: &Value, sort_keys: bool) -> Cow<'_, Value> {
     if sort_keys {
-        value.sort_object_keys(true)
+        Cow::Owned(value.sort_object_keys(true))
     } else {
-        value.clone()
+        Cow::Borrowed(value)
     }
-}
-
-fn serialize_json_with_formatter(
-    json: &serde_json::Value,
-    indent: &[u8],
-) -> Result<String, AqError> {
-    let mut bytes = Vec::new();
-    let formatter = serde_json::ser::PrettyFormatter::with_indent(indent);
-    let mut serializer = serde_json::Serializer::with_formatter(&mut bytes, formatter);
-    json.serialize(&mut serializer)
-        .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))?;
-    String::from_utf8(bytes).map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
 }
 
 fn parse_csv_documents(
@@ -799,7 +1341,7 @@ fn row_width(row: &Value) -> Option<usize> {
 }
 
 fn csv_row_value(fields: Vec<String>, tabular_coercion: TabularCoercion) -> Value {
-    Value::Array(
+    Value::array(
         fields
             .into_iter()
             .map(|field| coerce_tabular_field(field, tabular_coercion))
@@ -954,13 +1496,13 @@ fn render_table(values: &[Value], options: RenderOptions) -> Result<String, AqEr
 fn table_rows(values: &[Value], sort_keys: bool) -> Vec<Value> {
     let prepared = values
         .iter()
-        .map(|value| prepare_output_value(value, sort_keys))
+        .map(|value| prepare_output_value(value, sort_keys).into_owned())
         .collect::<Vec<_>>();
 
     if prepared.len() == 1 {
         if let Value::Array(rows) = prepared[0].untagged() {
             if should_expand_table_rows(rows) {
-                return rows.clone();
+                return rows.to_vec();
             }
         }
     }
@@ -1212,7 +1754,9 @@ fn merge_table_column_kind(
 ) -> Option<TableColumnKind> {
     match value.untagged() {
         Value::Null => kind,
-        Value::Integer(_) | Value::Float(_) => kind.or(Some(TableColumnKind::Numeric)),
+        Value::Integer(_) | Value::Decimal(_) | Value::Float(_) => {
+            kind.or(Some(TableColumnKind::Numeric))
+        }
         _ => Some(TableColumnKind::Other),
     }
 }
@@ -1243,17 +1787,18 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => value_kind(value),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use crate::format::{
-        detect_format_for_input, parse_text, parse_text_with_tabular_coercion, render,
-        sniff_format, DetectConflictPolicy, Format, RenderOptions, TabularCoercion,
+        detect_format_for_input, parse_text, parse_text_with_tabular_coercion, read_bytes, render,
+        render_json_value, render_jsonl_value, sniff_format, DetectConflictPolicy, Format,
+        RenderOptions, TabularCoercion,
     };
-    use crate::value::Value;
+    use crate::value::{DecimalValue, Value};
     use std::path::Path;
 
     #[test]
@@ -1266,11 +1811,11 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("name".to_string()),
                     Value::String("note".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("alice".to_string()),
                     Value::String("line 1\nline 2".to_string())
                 ])
@@ -1284,7 +1829,7 @@ mod tests {
             .expect("tsv should parse");
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::String("alice".to_string()),
                 Value::String("a\tb".to_string()),
                 Value::String("line\n2".to_string()),
@@ -1303,7 +1848,7 @@ mod tests {
         .expect("csv should parse");
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(1),
                 Value::Bool(true),
                 Value::Null,
@@ -1325,7 +1870,7 @@ mod tests {
         .expect("tsv should parse");
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(1),
                 Value::Bool(true),
                 Value::Null,
@@ -1355,12 +1900,13 @@ mod tests {
         let values = parse_text("value: !Thing x\n", Format::Yaml).expect("yaml should parse");
         assert_eq!(
             values,
-            vec![Value::Object(indexmap::indexmap! {
-                "value".to_string() => Value::Tagged {
+            vec![Value::object(crate::value::ObjectMap::from_iter([(
+                "value".to_string(),
+                Value::Tagged {
                     tag: "!Thing".to_string(),
                     value: Box::new(Value::String("x".to_string())),
                 }
-            })]
+            )]))]
         );
 
         let rendered = crate::format::render(
@@ -1402,7 +1948,111 @@ mod tests {
 
     #[test]
     fn does_not_sniff_blank_input_as_toml() {
-        assert_eq!(sniff_format(" \n\t\r\n"), None);
+        assert!(sniff_format(" \n\t\r\n").is_none());
+    }
+
+    #[test]
+    fn parses_sniffed_json_after_bom_and_whitespace() {
+        let documents = read_bytes(
+            None,
+            "\u{FEFF}  {\"name\":\"alice\"}\n".as_bytes(),
+            None,
+            false,
+            DetectConflictPolicy::WarnFallback,
+            TabularCoercion::Strings,
+        )
+        .expect("json should parse");
+        assert_eq!(documents.len(), 1);
+        assert_eq!(documents[0].format, Format::Json);
+        assert_eq!(
+            documents[0].value,
+            Value::object(crate::value::ObjectMap::from_iter([(
+                "name".to_string(),
+                Value::String("alice".to_string())
+            )]))
+        );
+    }
+
+    #[test]
+    fn direct_json_output_matches_value_conversion() {
+        let datetime = chrono::DateTime::parse_from_rfc3339("2026-09-23T12:34:56Z")
+            .expect("datetime should parse")
+            .with_timezone(&chrono::Utc);
+        let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 23).expect("date should parse");
+        let value = Value::object(crate::value::ObjectMap::from_iter([
+            (
+                "numbers".to_string(),
+                Value::array(vec![
+                    Value::Decimal(
+                        DecimalValue::parse("123456789012345678901234567890.125")
+                            .expect("decimal should parse"),
+                    ),
+                    Value::Float(-0.0),
+                    Value::Float(f64::NAN),
+                    Value::Float(f64::INFINITY),
+                ]),
+            ),
+            ("bytes".to_string(), Value::Bytes(vec![0, 127, 255])),
+            (
+                "text".to_string(),
+                Value::String("quote\" and newline\n".to_string()),
+            ),
+            ("datetime".to_string(), Value::DateTime(datetime)),
+            ("date".to_string(), Value::Date(date)),
+            (
+                "tagged".to_string(),
+                Value::Tagged {
+                    tag: "!Example".to_string(),
+                    value: Box::new(Value::array(vec![Value::Null, Value::Bool(true)])),
+                },
+            ),
+        ]));
+
+        for sort_keys in [false, true] {
+            let prepared = if sort_keys {
+                value.sort_object_keys(true)
+            } else {
+                value.clone()
+            };
+            let json = prepared.to_json().expect("value should convert to JSON");
+            let compact = RenderOptions {
+                compact: true,
+                sort_keys,
+                ..RenderOptions::default()
+            };
+            assert_eq!(
+                render_json_value(&value, compact).expect("JSON should render"),
+                serde_json::to_string(&json).expect("JSON should serialize")
+            );
+            assert_eq!(
+                render_jsonl_value(&value, compact).expect("JSONL should render"),
+                serde_json::to_string(&json).expect("JSON should serialize")
+            );
+            assert_eq!(
+                render_json_value(
+                    &value,
+                    RenderOptions {
+                        sort_keys,
+                        ..RenderOptions::default()
+                    }
+                )
+                .expect("pretty JSON should render"),
+                serde_json::to_string_pretty(&json).expect("JSON should serialize")
+            );
+        }
+
+        let rendered = render(
+            &[value.clone(), Value::Null],
+            Format::Jsonl,
+            RenderOptions::default(),
+        )
+        .expect("JSONL results should render");
+        let expected = format!(
+            "{}\nnull\n",
+            serde_json::to_string(&value.to_json().expect("value should convert to JSON"))
+                .expect("JSON should serialize")
+        );
+        assert_eq!(rendered, expected);
     }
 
     #[test]
@@ -1437,14 +2087,14 @@ mod tests {
     fn renders_object_table_output() {
         let rendered = render(
             &[
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("alice".to_string()),
-                    "role".to_string() => Value::String("admin".to_string()),
-                }),
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("bob".to_string()),
-                    "role".to_string() => Value::String("ops".to_string()),
-                }),
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("alice".to_string())),
+                    ("role".to_string(), Value::String("admin".to_string())),
+                ])),
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("bob".to_string())),
+                    ("role".to_string(), Value::String("ops".to_string())),
+                ])),
             ],
             Format::Table,
             RenderOptions::default(),
@@ -1459,15 +2109,15 @@ mod tests {
     #[test]
     fn renders_single_array_of_objects_as_table_rows() {
         let rendered = render(
-            &[Value::Array(vec![
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("alice".to_string()),
-                    "role".to_string() => Value::String("admin".to_string()),
-                }),
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("bob".to_string()),
-                    "role".to_string() => Value::String("ops".to_string()),
-                }),
+            &[Value::array(vec![
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("alice".to_string())),
+                    ("role".to_string(), Value::String("admin".to_string())),
+                ])),
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("bob".to_string())),
+                    ("role".to_string(), Value::String("ops".to_string())),
+                ])),
             ])],
             Format::Table,
             RenderOptions::default(),
@@ -1483,11 +2133,11 @@ mod tests {
     fn renders_array_table_output_with_escaped_cells() {
         let rendered = render(
             &[
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("alice".to_string()),
                     Value::String("line 1\nline 2".to_string()),
                 ]),
-                Value::Array(vec![Value::String("bob".to_string()), Value::Null]),
+                Value::array(vec![Value::String("bob".to_string()), Value::Null]),
             ],
             Format::Table,
             RenderOptions::default(),
@@ -1503,16 +2153,16 @@ mod tests {
     fn right_aligns_numeric_table_columns() {
         let rendered = render(
             &[
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("alice".to_string()),
-                    "count".to_string() => Value::Integer(12),
-                    "score".to_string() => Value::Float(3.5),
-                }),
-                Value::Object(indexmap::indexmap! {
-                    "name".to_string() => Value::String("bob".to_string()),
-                    "count".to_string() => Value::Integer(2),
-                    "score".to_string() => Value::Integer(42),
-                }),
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("alice".to_string())),
+                    ("count".to_string(), Value::Integer(12)),
+                    ("score".to_string(), Value::Float(3.5)),
+                ])),
+                Value::object(crate::value::ObjectMap::from_iter([
+                    ("name".to_string(), Value::String("bob".to_string())),
+                    ("count".to_string(), Value::Integer(2)),
+                    ("score".to_string(), Value::Integer(42)),
+                ])),
             ],
             Format::Table,
             RenderOptions::default(),

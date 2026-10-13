@@ -1,0 +1,18 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: app-config
+  namespace: staging
+  uid: abc123
+  ownerReferences:
+    - apiVersion: apps/v1
+      kind: Deployment
+      name: app
+  resourceVersion: "7"
+  creationTimestamp: "2024-01-01T00:00:00Z"
+  managedFields:
+    - manager: kubectl
+  annotations:
+    note: keep-me
+  labels:
+    tier: backend

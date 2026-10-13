@@ -1,7 +1,7 @@
 # aq
 
 [![uses nix](https://img.shields.io/badge/uses-nix-%237EBAE4)](https://nixos.org/)
-![rust](https://img.shields.io/badge/Rust-1.95%2B-orange.svg)
+![rust](https://img.shields.io/badge/Rust-stable-orange.svg)
 
 `aq` is a jq-style CLI for querying and rewriting structured data across more than just JSON.
 
@@ -18,18 +18,18 @@ It currently supports:
 - Release artifacts:
   tagged releases publish Linux musl `x86_64` and `aarch64`, macOS `aarch64`, and Windows `x86_64` binaries.
 - Nix:
-  TODO
+  `nix-build -A bin` builds a static Linux binary into `./result/bin/aq`.
+- Cargo:
+  `cargo install --git https://github.com/jpetrucciani/aq`
 
 ## Quick Start
 
 ```bash
-cargo build --release
-
 aq '.users[] | select(.age >= 30) | .name' users.json
 aq '.name' -
-aq -f yaml -o json '.services[].port' compose.yaml
+aq -p yaml -o json '.services[].port' compose.yaml
 aq -o table '.items[] | {name, status, owner}' data.json
-aq --stream 'select(.status >= 500)' logs.jsonl
+aq --line-stream 'select(.status >= 500)' logs.jsonl
 aq --in-place '.version = "2.0"' config.toml
 aq -n --starlark '1 + 2'
 aq -n -P
@@ -55,6 +55,7 @@ aq --slurp 'merge_all(true)' base.yaml env.yaml local.yaml
 ## Docs
 
 - Site source: [`docs/`](docs/)
+- CLI reference: [`docs/cli.md`](docs/cli.md)
 - Performance: [`docs/performance.md`](docs/performance.md)
 - jq compatibility: [`docs/jq-compatibility.md`](docs/jq-compatibility.md)
 - Starlark: [`docs/starlark.md`](docs/starlark.md)

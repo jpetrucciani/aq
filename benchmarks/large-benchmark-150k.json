@@ -1,0 +1,892 @@
+{
+  "date": "2026-10-13 15:20 UTC",
+  "command": "scripts/large_benchmark.py --sizes large --json-out benchmarks/large-benchmark-150k.json --markdown-out benchmarks/large-benchmark-150k.md",
+  "machine": {
+    "cpu": "AMD Ryzen Threadripper 9960X 24-Cores",
+    "nproc": 48,
+    "kernel": "6.6.87.2-microsoft-standard-WSL2",
+    "os": "Linux",
+    "mem_total_gb": 88.37868118286133,
+    "python": "3.14.7",
+    "loadavg_start": [
+      1.4345703125,
+      1.81005859375,
+      1.2294921875
+    ]
+  },
+  "tools": {
+    "aq": {
+      "binary": "/home/jacobi/dev/oss/aq/target/release/aq",
+      "version": "aq 0.2.0"
+    },
+    "jq": {
+      "binary": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq",
+      "version": "jq-1.8.2"
+    },
+    "gojq": {
+      "binary": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq",
+      "version": "gojq 0.12.19 (rev: HEAD/go1.26.7)"
+    },
+    "jaq": {
+      "binary": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq",
+      "version": "jaq 3.1.1"
+    },
+    "yq": {
+      "binary": "/nix/store/wnh2xakcycx328c14s9dvpwq2diyg8hf-yq-go-4.53.3/bin/yq",
+      "version": "yq (https://github.com/mikefarah/yq/) version v4.53.3"
+    }
+  },
+  "data_version": 1,
+  "seed": 20240611,
+  "sizes": {
+    "large": 150000
+  },
+  "datasets": {
+    "v1-records-csv-large-150000.csv": {
+      "dataset": "records-csv",
+      "size": "large",
+      "rows": 150000,
+      "bytes": 17999668
+    },
+    "v1-records-json-large-150000.json": {
+      "dataset": "records-json",
+      "size": "large",
+      "rows": 150000,
+      "bytes": 55268038
+    },
+    "v1-records-jsonl-large-150000.jsonl": {
+      "dataset": "records-jsonl",
+      "size": "large",
+      "rows": 150000,
+      "bytes": 55118035
+    }
+  },
+  "runs": 3,
+  "timeout_seconds": 30.0,
+  "wall_seconds": 95.61683802300831,
+  "cases": [
+    {
+      "case": "identity_pretty",
+      "category": "parse+print",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq . /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq . /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq . /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq . /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.3075132849626243,
+            0.26559166103834286,
+            0.2703778239665553
+          ],
+          "min_seconds": 0.26559166103834286,
+          "median_seconds": 0.2703778239665553,
+          "max_rss_mb": 541.03125
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            1.2852885120082647,
+            1.2747148370253853,
+            1.2561846189782955
+          ],
+          "min_seconds": 1.2561846189782955,
+          "median_seconds": 1.2747148370253853,
+          "max_rss_mb": 474.61328125
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.798986948968377,
+            0.8040068440022878,
+            0.8035276880254969
+          ],
+          "min_seconds": 0.798986948968377,
+          "median_seconds": 0.8035276880254969,
+          "max_rss_mb": 492.75
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.7465115020168014,
+            0.7464280750136822,
+            0.7364196050330065
+          ],
+          "min_seconds": 0.7364196050330065,
+          "median_seconds": 0.7464280750136822,
+          "max_rss_mb": 552.99609375
+        }
+      },
+      "aq_over_jq": 0.21210847800084942,
+      "aq_over": {
+        "gojq": 0.3364884969066254,
+        "jaq": 0.3622289045888302
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "length",
+      "category": "parse+print",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq length /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq length /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq length /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq length /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.162320589995943,
+            0.1600378020084463,
+            0.1642529839882627
+          ],
+          "min_seconds": 0.1600378020084463,
+          "median_seconds": 0.162320589995943,
+          "max_rss_mb": 359.15234375
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.8488055639900267,
+            0.8588526729727164,
+            0.8599017909727991
+          ],
+          "min_seconds": 0.8488055639900267,
+          "median_seconds": 0.8588526729727164,
+          "max_rss_mb": 451.859375
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.5512806059559807,
+            0.5469810210051946,
+            0.5312863309518434
+          ],
+          "min_seconds": 0.5312863309518434,
+          "median_seconds": 0.5469810210051946,
+          "max_rss_mb": 370.125
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.46444402501219884,
+            0.4776274340110831,
+            0.46197472198400646
+          ],
+          "min_seconds": 0.46197472198400646,
+          "median_seconds": 0.46444402501219884,
+          "max_rss_mb": 553.37109375
+        }
+      },
+      "aq_over_jq": 0.18899701322941512,
+      "aq_over": {
+        "gojq": 0.2967572617010444,
+        "jaq": 0.349494408915433
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "select_count",
+      "category": "filter",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq '[.[] | select(.age > 50 and .active)] | length' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq '[.[] | select(.age > 50 and .active)] | length' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq '[.[] | select(.age > 50 and .active)] | length' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq '[.[] | select(.age > 50 and .active)] | length' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.20563559600850567,
+            0.19338015303947031,
+            0.1930219290079549
+          ],
+          "min_seconds": 0.1930219290079549,
+          "median_seconds": 0.19338015303947031,
+          "max_rss_mb": 363.4296875
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            1.0053896159515716,
+            1.03042495198315,
+            1.0181383320013992
+          ],
+          "min_seconds": 1.0053896159515716,
+          "median_seconds": 1.0181383320013992,
+          "max_rss_mb": 454.11328125
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.6001193230040371,
+            0.603596665954683,
+            0.6081406410085037
+          ],
+          "min_seconds": 0.6001193230040371,
+          "median_seconds": 0.603596665954683,
+          "max_rss_mb": 387.375
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.6155056689749472,
+            0.661362128041219,
+            0.6503524900181219
+          ],
+          "min_seconds": 0.6155056689749472,
+          "median_seconds": 0.6503524900181219,
+          "max_rss_mb": 559.37109375
+        }
+      },
+      "aq_over_jq": 0.18993504807871683,
+      "aq_over": {
+        "gojq": 0.32037975679274044,
+        "jaq": 0.29734667892804073
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "group_by_count",
+      "category": "aggregation",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq -c 'group_by(.addr.city) | map({city: .[0].addr.city, n: length})' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -c 'group_by(.addr.city) | map({city: .[0].addr.city, n: length})' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -c 'group_by(.addr.city) | map({city: .[0].addr.city, n: length})' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -c 'group_by(.addr.city) | map({city: .[0].addr.city, n: length})' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.2807845769566484,
+            0.26667371299117804,
+            0.2779494699789211
+          ],
+          "min_seconds": 0.26667371299117804,
+          "median_seconds": 0.2779494699789211,
+          "max_rss_mb": 383.546875
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            1.5490720040397719,
+            1.4188472169917077,
+            1.5415479799848981
+          ],
+          "min_seconds": 1.4188472169917077,
+          "median_seconds": 1.5415479799848981,
+          "max_rss_mb": 470.1875
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.9773347019799985,
+            0.9563359650201164,
+            0.970075348042883
+          ],
+          "min_seconds": 0.9563359650201164,
+          "median_seconds": 0.970075348042883,
+          "max_rss_mb": 420.75
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.8936464209691621,
+            0.8347840490168892,
+            0.8585190970334224
+          ],
+          "min_seconds": 0.8347840490168892,
+          "median_seconds": 0.8585190970334224,
+          "max_rss_mb": 585.37109375
+        }
+      },
+      "aq_over_jq": 0.1803054290802185,
+      "aq_over": {
+        "gojq": 0.2865235886466771,
+        "jaq": 0.3237545570498829
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "sort_by",
+      "category": "aggregation",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq -c 'sort_by(.score) | map(.id)' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -c 'sort_by(.score) | map(.id)' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -c 'sort_by(.score) | map(.id)' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -c 'sort_by(.score) | map(.id)' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.3104086699895561,
+            0.30869522102875635,
+            0.3147228210000321
+          ],
+          "min_seconds": 0.30869522102875635,
+          "median_seconds": 0.3104086699895561,
+          "max_rss_mb": 383.09765625
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            1.6494902350241318,
+            1.7467762309825048,
+            1.6298850169987418
+          ],
+          "min_seconds": 1.6298850169987418,
+          "median_seconds": 1.6494902350241318,
+          "max_rss_mb": 470.23828125
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            2.005348453007173,
+            2.043678849004209,
+            2.1380084530101158
+          ],
+          "min_seconds": 2.005348453007173,
+          "median_seconds": 2.043678849004209,
+          "max_rss_mb": 724.5
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            1.1098356670117937,
+            1.083849104004912,
+            1.0909475469961762
+          ],
+          "min_seconds": 1.083849104004912,
+          "median_seconds": 1.0909475469961762,
+          "max_rss_mb": 567.7421875
+        }
+      },
+      "aq_over_jq": 0.18818460600648226,
+      "aq_over": {
+        "gojq": 0.15188720583021348,
+        "jaq": 0.2845312506950841
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "interpolation",
+      "category": "strings",
+      "size": "large",
+      "dataset": "records-json",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq -r '.[] | \"\\(.id): \\(.name) <\\(.email)> score=\\(.score) tags=\\(.tags)\"' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -r '.[] | \"\\(.id): \\(.name) <\\(.email)> score=\\(.score) tags=\\(.tags)\"' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -r '.[] | \"\\(.id): \\(.name) <\\(.email)> score=\\(.score) tags=\\(.tags)\"' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -r '.[] | \"\\(.id): \\(.name) <\\(.email)> score=\\(.score) tags=\\(.tags)\"' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-json-large-150000.json"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.2745951620163396,
+            0.376706673996523,
+            0.28073575999587774
+          ],
+          "min_seconds": 0.2745951620163396,
+          "median_seconds": 0.28073575999587774,
+          "max_rss_mb": 361.1484375
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.9872363449539989,
+            0.9840733199962415,
+            0.9743320510024205
+          ],
+          "min_seconds": 0.9743320510024205,
+          "median_seconds": 0.9840733199962415,
+          "max_rss_mb": 460.6171875
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.8556678120512515,
+            0.8680333269876428,
+            0.8603242169483565
+          ],
+          "min_seconds": 0.8556678120512515,
+          "median_seconds": 0.8603242169483565,
+          "max_rss_mb": 510.0
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.8527050989796408,
+            0.7529496910283342,
+            0.8272496749996208
+          ],
+          "min_seconds": 0.7529496910283342,
+          "median_seconds": 0.8272496749996208,
+          "max_rss_mb": 553.3671875
+        }
+      },
+      "aq_over_jq": 0.28527931231480796,
+      "aq_over": {
+        "gojq": 0.326313911041202,
+        "jaq": 0.33936037508386624
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "jsonl_select",
+      "category": "jsonl",
+      "size": "large",
+      "dataset": "records-jsonl",
+      "note": "",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.05977433797670528,
+            0.06418723199749365,
+            0.04267999198054895
+          ],
+          "min_seconds": 0.04267999198054895,
+          "median_seconds": 0.05977433797670528,
+          "max_rss_mb": 125.8125
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.428074989002198,
+            0.4645597320050001,
+            0.42845067399321124
+          ],
+          "min_seconds": 0.428074989002198,
+          "median_seconds": 0.42845067399321124,
+          "max_rss_mb": 3.75
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.7706659919931553,
+            0.7300512060173787,
+            0.7178204849478789
+          ],
+          "min_seconds": 0.7178204849478789,
+          "median_seconds": 0.7300512060173787,
+          "max_rss_mb": 12.41796875
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.36112281103851274,
+            0.3426468900288455,
+            0.362026576010976
+          ],
+          "min_seconds": 0.3426468900288455,
+          "median_seconds": 0.36112281103851274,
+          "max_rss_mb": 64.9296875
+        }
+      },
+      "aq_over_jq": 0.13951276449072036,
+      "aq_over": {
+        "gojq": 0.08187691148788044,
+        "jaq": 0.1655235730050033
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "jsonl_stream_select",
+      "category": "jsonl",
+      "size": "large",
+      "dataset": "records-jsonl",
+      "note": "aq --line-stream mode; jq runs its default per-document mode as the baseline",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq --line-stream -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -c 'select(.age > 60) | .id' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-jsonl-large-150000.jsonl"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.23665076500037685,
+            0.2357330090017058,
+            0.23806155199417844
+          ],
+          "min_seconds": 0.2357330090017058,
+          "median_seconds": 0.23665076500037685,
+          "max_rss_mb": 12.76171875
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.4265529820113443,
+            0.4310516339610331,
+            0.4297666060156189
+          ],
+          "min_seconds": 0.4265529820113443,
+          "median_seconds": 0.4297666060156189,
+          "max_rss_mb": 3.75
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.7714902029838413,
+            0.7542319569620304,
+            0.7146064149565063
+          ],
+          "min_seconds": 0.7146064149565063,
+          "median_seconds": 0.7542319569620304,
+          "max_rss_mb": 11.4921875
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.34447273204568774,
+            0.3686672699986957,
+            0.3426711770007387
+          ],
+          "min_seconds": 0.3426711770007387,
+          "median_seconds": 0.34447273204568774,
+          "max_rss_mb": 64.9296875
+        }
+      },
+      "aq_over_jq": 0.5506494960005718,
+      "aq_over": {
+        "gojq": 0.31376390620411004,
+        "jaq": 0.6869941884659527
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    },
+    {
+      "case": "csv_to_json",
+      "category": "formats",
+      "size": "large",
+      "dataset": "records-csv",
+      "note": "aq reads CSV rows as string arrays; jq splits raw lines (fields contain no quotes/commas)",
+      "commands": {
+        "aq": "/home/jacobi/dev/oss/aq/target/release/aq -o json -c . /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-csv-large-150000.csv",
+        "jq": "/nix/store/hyz22a0l5b5kv7yfypw4ss6d36vbzg01-jq-1.8.2-bin/bin/jq -R -c 'split(\",\")' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-csv-large-150000.csv",
+        "gojq": "/nix/store/zw75f2xkabr6xvf10jvkcdpifaccicwf-gojq-0.12.19/bin/gojq -R -c 'split(\",\")' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-csv-large-150000.csv",
+        "jaq": "/nix/store/d1clyfp6n2fvhf5sra1qnzi0sgv1y257-jaq-3.1.1/bin/jaq -R -c 'split(\",\")' /home/jacobi/dev/oss/aq/tmp/bench-data/v1-records-csv-large-150000.csv"
+      },
+      "results": {
+        "aq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.15503774001263082,
+            0.11509802099317312,
+            0.15641990001313388
+          ],
+          "min_seconds": 0.11509802099317312,
+          "median_seconds": 0.15503774001263082,
+          "max_rss_mb": 132.71484375
+        },
+        "jq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.2988089700229466,
+            0.2858196170418523,
+            0.2848065540310927
+          ],
+          "min_seconds": 0.2848065540310927,
+          "median_seconds": 0.2858196170418523,
+          "max_rss_mb": 3.75
+        },
+        "gojq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.28189947904320434,
+            0.30165678303455934,
+            0.2799355509923771
+          ],
+          "min_seconds": 0.2799355509923771,
+          "median_seconds": 0.28189947904320434,
+          "max_rss_mb": 11.7421875
+        },
+        "jaq": {
+          "status": "ok",
+          "samples_seconds": [
+            0.31139425601577386,
+            0.3224896779865958,
+            0.3414646179880947
+          ],
+          "min_seconds": 0.31139425601577386,
+          "median_seconds": 0.3224896779865958,
+          "max_rss_mb": 29.3046875
+        }
+      },
+      "aq_over_jq": 0.5424321172116355,
+      "aq_over": {
+        "gojq": 0.5499752625965992,
+        "jaq": 0.48075256541722533
+      },
+      "check": {
+        "status": "match",
+        "reference": "jq"
+      }
+    }
+  ],
+  "summary": {
+    "compared": 9,
+    "geomean_aq_over_jq": 0.2440504080413773,
+    "geomean_aq_over": {
+      "gojq": {
+        "pairs": 9,
+        "geomean": 0.26488128006881434
+      },
+      "jaq": {
+        "pairs": 9,
+        "geomean": 0.34219193684981347
+      }
+    },
+    "aq_faster": 9,
+    "aq_slower": 0,
+    "roughly_equal": 0,
+    "tolerance": 0.05,
+    "per_category": {
+      "parse+print": {
+        "cases": 2,
+        "geomean_aq_over_jq": 0.20021955154978655,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 2,
+            "geomean": 0.31599905844149356
+          },
+          "jaq": {
+            "pairs": 2,
+            "geomean": 0.3558046892627443
+          }
+        }
+      },
+      "filter": {
+        "cases": 1,
+        "geomean_aq_over_jq": 0.18993504807871686,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 1,
+            "geomean": 0.32037975679274044
+          },
+          "jaq": {
+            "pairs": 1,
+            "geomean": 0.2973466789280407
+          }
+        }
+      },
+      "aggregation": {
+        "cases": 2,
+        "geomean_aq_over_jq": 0.1842028939302818,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 2,
+            "geomean": 0.20861272081057103
+          },
+          "jaq": {
+            "pairs": 2,
+            "geomean": 0.3035099488248057
+          }
+        }
+      },
+      "strings": {
+        "cases": 1,
+        "geomean_aq_over_jq": 0.28527931231480796,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 1,
+            "geomean": 0.32631391104120205
+          },
+          "jaq": {
+            "pairs": 1,
+            "geomean": 0.33936037508386624
+          }
+        }
+      },
+      "numbers": {
+        "cases": 0,
+        "geomean_aq_over_jq": null,
+        "geomean_aq_over": {}
+      },
+      "jsonl": {
+        "cases": 2,
+        "geomean_aq_over_jq": 0.2771689619211748,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 2,
+            "geomean": 0.16028106431005987
+          },
+          "jaq": {
+            "pairs": 2,
+            "geomean": 0.3372146685845044
+          }
+        }
+      },
+      "formats": {
+        "cases": 1,
+        "geomean_aq_over_jq": 0.5424321172116355,
+        "geomean_aq_over": {
+          "gojq": {
+            "pairs": 1,
+            "geomean": 0.5499752625965992
+          },
+          "jaq": {
+            "pairs": 1,
+            "geomean": 0.48075256541722533
+          }
+        }
+      },
+      "startup": {
+        "cases": 0,
+        "geomean_aq_over_jq": null,
+        "geomean_aq_over": {}
+      },
+      "deep": {
+        "cases": 0,
+        "geomean_aq_over_jq": null,
+        "geomean_aq_over": {}
+      }
+    },
+    "per_size": {
+      "large": {
+        "cases": 9,
+        "geomean_aq_over_jq": 0.2440504080413773
+      }
+    },
+    "biggest_wins": [
+      [
+        "jsonl_select",
+        "large",
+        0.13951276449072036
+      ],
+      [
+        "group_by_count",
+        "large",
+        0.1803054290802185
+      ],
+      [
+        "sort_by",
+        "large",
+        0.18818460600648226
+      ],
+      [
+        "length",
+        "large",
+        0.18899701322941512
+      ],
+      [
+        "select_count",
+        "large",
+        0.18993504807871683
+      ],
+      [
+        "identity_pretty",
+        "large",
+        0.21210847800084942
+      ],
+      [
+        "interpolation",
+        "large",
+        0.28527931231480796
+      ],
+      [
+        "csv_to_json",
+        "large",
+        0.5424321172116355
+      ]
+    ],
+    "biggest_losses": [
+      [
+        "jsonl_stream_select",
+        "large",
+        0.5506494960005718
+      ],
+      [
+        "csv_to_json",
+        "large",
+        0.5424321172116355
+      ],
+      [
+        "interpolation",
+        "large",
+        0.28527931231480796
+      ],
+      [
+        "identity_pretty",
+        "large",
+        0.21210847800084942
+      ],
+      [
+        "select_count",
+        "large",
+        0.18993504807871683
+      ],
+      [
+        "length",
+        "large",
+        0.18899701322941512
+      ],
+      [
+        "sort_by",
+        "large",
+        0.18818460600648226
+      ],
+      [
+        "group_by_count",
+        "large",
+        0.1803054290802185
+      ]
+    ],
+    "mismatches": [],
+    "failures": []
+  }
+}

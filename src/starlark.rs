@@ -5,6 +5,7 @@ use std::fmt;
 use std::hash::Hash;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use allocative::Allocative;
@@ -13,6 +14,7 @@ use base64::engine::general_purpose::{
     URL_SAFE as BASE64_URL_SAFE, URL_SAFE_NO_PAD as BASE64_URL_SAFE_NO_PAD,
 };
 use base64::Engine as _;
+use bigdecimal::num_bigint::BigInt;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, Timelike, Utc};
 use indexmap::IndexMap;
 use regex::Regex;
@@ -28,6 +30,7 @@ use starlark::eval::{Evaluator, ReturnFileLoader};
 use starlark::starlark_module;
 use starlark::syntax::{AstModule, Dialect};
 use starlark::values::dict::DictRef;
+use starlark::values::float::StarlarkFloat;
 use starlark::values::list::ListRef;
 use starlark::values::none::NoneOr;
 use starlark::values::tuple::TupleRef;
@@ -39,9 +42,11 @@ use crate::error::AqError;
 use crate::format::{
     parse_text, read_path, render, DetectConflictPolicy, Format, InputDocument, RenderOptions,
 };
-use crate::inplace::write_atomically;
+use crate::inplace::write_atomic;
 use crate::query::{evaluate, parse};
-use crate::value::{parse_common_datetime_string, parse_date_string, Value};
+use crate::value::{
+    parse_common_datetime_string, parse_date_string, DecimalValue, ObjectMap, Value,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StarlarkCapabilities {
@@ -788,6 +793,9 @@ impl StarlarkReplSession {
         &self,
         path: &Path,
     ) -> Result<Option<StarlarkReplValue>, AqError> {
+        if !self.context.capabilities.filesystem {
+            return Err(load_disabled_error());
+        }
         let resolved = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -900,7 +908,7 @@ fn repl_namespace_names(
         )));
     };
     let mut names = Vec::with_capacity(values.len());
-    for value in values {
+    for value in Arc::unwrap_or_clone(values).into_vec() {
         let Value::String(name) = value else {
             return Err(AqError::Starlark(format!(
                 "expected dir({name}) to contain only strings"
@@ -1258,10 +1266,18 @@ fn from_starlark_value(value: StarlarkValue) -> Result<Value, AqError> {
     if let Some(value) = value.unpack_bool() {
         return Ok(Value::Bool(value));
     }
-    if let Some(value) = i64::unpack_value(value).map_err(|error| {
+    if let Some(value) = BigInt::unpack_value(value).map_err(|error| {
         AqError::Starlark(format!("starlark integer conversion failed: {error}"))
     })? {
-        return Ok(Value::Integer(value));
+        return Ok(match i64::try_from(&value) {
+            Ok(value) => Value::Integer(value),
+            Err(_) => Value::Decimal(DecimalValue::parse(&value.to_string())?),
+        });
+    }
+    if let Some(StarlarkFloat(value)) = StarlarkFloat::unpack_value_opt(value) {
+        if !value.is_finite() {
+            return Ok(Value::Float(value));
+        }
     }
     if let Some(value) = value.unpack_str() {
         return Ok(Value::String(value.to_owned()));
@@ -1282,17 +1298,17 @@ fn from_starlark_value(value: StarlarkValue) -> Result<Value, AqError> {
         for item in list.iter() {
             out.push(from_starlark_value(item)?);
         }
-        return Ok(Value::Array(out));
+        return Ok(Value::array(out));
     }
     if let Some(tuple) = TupleRef::from_value(value) {
         let mut out = Vec::with_capacity(tuple.len());
         for item in tuple.content() {
             out.push(from_starlark_value(*item)?);
         }
-        return Ok(Value::Array(out));
+        return Ok(Value::array(out));
     }
     if let Some(dict) = DictRef::from_value(value) {
-        let mut out = IndexMap::with_capacity(dict.len());
+        let mut out = IndexMap::with_capacity_and_hasher(dict.len(), Default::default());
         for (key, value) in dict.iter() {
             let Some(key) = key.unpack_str() else {
                 return Err(AqError::Starlark(
@@ -1301,7 +1317,7 @@ fn from_starlark_value(value: StarlarkValue) -> Result<Value, AqError> {
             };
             out.insert(key.to_owned(), from_starlark_value(value)?);
         }
-        return Ok(Value::Object(out));
+        return Ok(Value::object(out));
     }
     let json = value.to_json_value().map_err(|error| {
         AqError::Starlark(format!(
@@ -1383,6 +1399,12 @@ fn to_starlark_value<'v>(value: &Value, heap: &'v Heap) -> starlark::Result<Star
         Value::Decimal(value) => {
             if let Some(value) = value.as_i64_exact() {
                 Ok(heap.alloc(value))
+            } else if value.is_integer() && !value.is_lossy_float() {
+                let (digits, _) = value
+                    .as_bigdecimal()
+                    .with_scale(0)
+                    .into_bigint_and_exponent();
+                Ok(heap.alloc(digits))
             } else {
                 Ok(heap.alloc(value.to_f64_lossy()))
             }
@@ -1391,14 +1413,14 @@ fn to_starlark_value<'v>(value: &Value, heap: &'v Heap) -> starlark::Result<Star
         Value::String(value) => Ok(heap.alloc(value.as_str())),
         Value::Array(values) => {
             let mut out = Vec::with_capacity(values.len());
-            for value in values {
+            for value in values.iter() {
                 out.push(to_starlark_value(value, heap)?);
             }
             Ok(heap.alloc(out))
         }
         Value::Object(values) => {
             let mut out = SmallMap::with_capacity(values.len());
-            for (key, value) in values {
+            for (key, value) in values.iter() {
                 out.insert(key.clone(), to_starlark_value(value, heap)?);
             }
             Ok(heap.alloc(out))
@@ -1412,7 +1434,7 @@ fn to_starlark_value<'v>(value: &Value, heap: &'v Heap) -> starlark::Result<Star
         }
         Value::DateTime(value) => Ok(heap.alloc(AqDateTime::new(*value))),
         Value::Date(value) => Ok(heap.alloc(AqDate::new(*value))),
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => to_starlark_value(value, heap),
     }
 }
 
@@ -1474,12 +1496,12 @@ fn all_documents(documents: Vec<InputDocument>) -> Vec<Value> {
 fn collapse_values(values: Vec<Value>) -> Value {
     let mut values = values.into_iter();
     match (values.next(), values.next()) {
-        (None, _) => Value::Array(Vec::new()),
+        (None, _) => Value::array(Vec::new()),
         (Some(first), None) => first,
         (Some(first), Some(second)) => {
             let mut out = vec![first, second];
             out.extend(values);
-            Value::Array(out)
+            Value::array(out)
         }
     }
 }
@@ -1503,7 +1525,7 @@ fn starlark_kind_name(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => starlark_kind_name(value),
     }
 }
 
@@ -1623,15 +1645,15 @@ fn set_path_value(
             Value::Object(fields) => {
                 let child = fields.get(name).cloned().unwrap_or(Value::Null);
                 let updated_child = set_path_value(&child, tail, replacement)?;
-                let mut updated = fields.clone();
+                let mut updated = IndexMap::clone(fields);
                 updated.insert(name.clone(), updated_child);
-                Ok(Value::Object(updated))
+                Ok(Value::object(updated))
             }
             Value::Null => {
                 let updated_child = set_path_value(&Value::Null, tail, replacement)?;
-                let mut updated = IndexMap::new();
+                let mut updated = IndexMap::default();
                 updated.insert(name.clone(), updated_child);
-                Ok(Value::Object(updated))
+                Ok(Value::object(updated))
             }
             Value::Array(_) => Err(StarlarkBuiltinError::new("cannot index array with string")),
             other => Err(StarlarkBuiltinError::new(format!(
@@ -1661,12 +1683,12 @@ fn set_path_index(
             };
             let child = items.get(resolved).cloned().unwrap_or(Value::Null);
             let updated_child = set_path_value(&child, tail, replacement)?;
-            let mut updated = items.clone();
+            let mut updated = items.to_vec();
             if resolved >= updated.len() {
                 updated.resize(resolved + 1, Value::Null);
             }
             updated[resolved] = updated_child;
-            Ok(Value::Array(updated))
+            Ok(Value::array(updated))
         }
         Value::Null => {
             if index < 0 {
@@ -1680,7 +1702,7 @@ fn set_path_index(
             let mut updated = Vec::new();
             updated.resize(resolved + 1, Value::Null);
             updated[resolved] = updated_child;
-            Ok(Value::Array(updated))
+            Ok(Value::array(updated))
         }
         Value::Object(_) => Err(StarlarkBuiltinError::new("cannot index object with number")),
         other => Err(StarlarkBuiltinError::new(format!(
@@ -1725,13 +1747,13 @@ fn clean_k8s_metadata_object(input: &Value) -> Value {
         return input.clone();
     };
 
-    let mut cleaned = IndexMap::new();
-    for field in PORTABLE_METADATA_FIELDS {
-        if let Some(value) = fields.get(*field) {
-            cleaned.insert((*field).to_string(), value.clone());
-        }
-    }
-    Value::Object(cleaned)
+    Value::object(
+        fields
+            .iter()
+            .filter(|(field, _)| PORTABLE_METADATA_FIELDS.contains(&field.as_str()))
+            .map(|(field, value)| (field.clone(), value.clone()))
+            .collect(),
+    )
 }
 
 fn clean_k8s_metadata_value(input: &Value) -> Result<Value, StarlarkBuiltinError> {
@@ -1742,27 +1764,27 @@ fn clean_k8s_metadata_value(input: &Value) -> Result<Value, StarlarkBuiltinError
     match input {
         Value::Array(values) => {
             let mut cleaned = Vec::with_capacity(values.len());
-            for value in values {
+            for value in values.iter() {
                 cleaned.push(clean_k8s_metadata_value(value)?);
             }
-            Ok(Value::Array(cleaned))
+            Ok(Value::array(cleaned))
         }
         Value::Object(fields) => {
-            let mut cleaned = fields.clone();
+            let mut cleaned = IndexMap::clone(fields);
             if let Some(metadata) = fields.get("metadata") {
                 cleaned.insert("metadata".to_string(), clean_k8s_metadata_object(metadata));
             }
             if let Some(items) = fields.get("items") {
                 cleaned.insert("items".to_string(), clean_k8s_metadata_value(items)?);
             }
-            Ok(Value::Object(cleaned))
+            Ok(Value::object(cleaned))
         }
         other => Ok(other.clone()),
     }
 }
 
 fn path_components_to_value(path: &[StarlarkPathComponent]) -> Value {
-    Value::Array(
+    Value::array(
         path.iter()
             .map(|component| match component {
                 StarlarkPathComponent::Field(value) => Value::String(value.clone()),
@@ -1784,7 +1806,7 @@ fn value_truthy(value: &Value) -> bool {
         Value::Object(value) => !value.is_empty(),
         Value::Bytes(value) => !value.is_empty(),
         Value::DateTime(_) | Value::Date(_) => true,
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => value_truthy(value),
     }
 }
 
@@ -1819,7 +1841,7 @@ fn collect_paths_inner(
             }
         }
         Value::Object(fields) => {
-            for (key, value) in fields {
+            for (key, value) in fields.iter() {
                 path.push(StarlarkPathComponent::Field(key.clone()));
                 if !leaves_only || !matches!(value.untagged(), Value::Array(_) | Value::Object(_)) {
                     out.push(path.clone());
@@ -1920,11 +1942,11 @@ fn walk_value_with_path<'v>(
                     include_path,
                 )?);
             }
-            Value::Array(out)
+            Value::array(out)
         }
         Value::Object(fields) => {
-            let mut out = IndexMap::with_capacity(fields.len());
-            for (key, value) in fields {
+            let mut out = IndexMap::with_capacity_and_hasher(fields.len(), Default::default());
+            for (key, value) in fields.iter() {
                 let mut child_path = path.to_vec();
                 child_path.push(StarlarkPathComponent::Field(key.clone()));
                 out.insert(
@@ -1932,7 +1954,7 @@ fn walk_value_with_path<'v>(
                     walk_value_with_path(value, &child_path, function, eval, include_path)?,
                 );
             }
-            Value::Object(out)
+            Value::object(out)
         }
         _ => value.clone(),
     };
@@ -1950,7 +1972,7 @@ fn walk_value_with_path<'v>(
 }
 
 fn delete_paths_object(
-    fields: &IndexMap<String, Value>,
+    fields: &ObjectMap,
     paths: &[Vec<StarlarkPathComponent>],
 ) -> Result<Value, StarlarkBuiltinError> {
     let mut direct = std::collections::BTreeSet::new();
@@ -1977,7 +1999,7 @@ fn delete_paths_object(
         }
     }
 
-    let mut updated = IndexMap::new();
+    let mut updated = IndexMap::default();
     for (key, value) in fields {
         if direct.contains(key) {
             continue;
@@ -1988,7 +2010,7 @@ fn delete_paths_object(
             updated.insert(key.clone(), value.clone());
         }
     }
-    Ok(Value::Object(updated))
+    Ok(Value::object(updated))
 }
 
 fn delete_paths_array(
@@ -2030,7 +2052,7 @@ fn delete_paths_array(
             updated.push(value.clone());
         }
     }
-    Ok(Value::Array(updated))
+    Ok(Value::array(updated))
 }
 
 fn starlark_read(
@@ -2055,7 +2077,7 @@ fn starlark_glob_record(
     value: Value,
     index: Option<usize>,
 ) -> Result<Value, StarlarkBuiltinError> {
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert("path".to_string(), Value::String(path.to_owned()));
     if let Some(index) = index {
         fields.insert(
@@ -2067,7 +2089,7 @@ fn starlark_glob_record(
         );
     }
     fields.insert("value".to_string(), value);
-    Ok(Value::Object(fields))
+    Ok(Value::object(fields))
 }
 
 fn starlark_read_glob(
@@ -2120,7 +2142,7 @@ fn starlark_render_value(
     let format = parse_format_name(format)?;
     let values = if stream {
         match value {
-            Value::Array(values) => values,
+            Value::Array(values) => Arc::unwrap_or_clone(values).into_vec(),
             other => vec![other],
         }
     } else {
@@ -2161,10 +2183,10 @@ fn starlark_read_text_glob(
     let mut values = Vec::new();
     for path in starlark_glob(pattern, false, base_dir)? {
         let text = starlark_read_text(&path, base_dir)?;
-        let mut record = IndexMap::new();
+        let mut record = IndexMap::default();
         record.insert("path".to_string(), Value::String(path));
         record.insert("text".to_string(), Value::String(text));
-        values.push(Value::Object(record));
+        values.push(Value::object(record));
     }
     Ok(values)
 }
@@ -2209,7 +2231,8 @@ fn starlark_write_text(
     if parents {
         ensure_parent_directory(&path)?;
     }
-    write_atomically(&path, text).map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
+    write_atomic(&path, text.as_bytes())
+        .map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
     i64::try_from(text.len())
         .map_err(|_| StarlarkBuiltinError::new("text length does not fit into i64"))
 }
@@ -2239,7 +2262,7 @@ fn starlark_batch_entries(
     };
 
     let mut out = Vec::with_capacity(entries.len());
-    for entry in entries {
+    for entry in entries.iter() {
         let Value::Object(fields) = entry else {
             return Err(StarlarkBuiltinError::new(format!(
                 "{name} entries must be objects"
@@ -2284,10 +2307,10 @@ fn starlark_write_text_batch(
             )));
         };
         let bytes = starlark_write_text(&path, &text, parents, base_dir)?;
-        let mut record = IndexMap::new();
+        let mut record = IndexMap::default();
         record.insert("path".to_string(), Value::String(path));
         record.insert("bytes".to_string(), Value::Integer(bytes));
-        results.push(Value::Object(record));
+        results.push(Value::object(record));
     }
     Ok(results)
 }
@@ -2312,10 +2335,10 @@ fn starlark_rewrite_text_glob<'v>(
     let mut results = Vec::new();
     for path in starlark_glob(pattern, false, base_dir)? {
         let bytes = starlark_rewrite_text(&path, function, eval, base_dir)?;
-        let mut record = IndexMap::new();
+        let mut record = IndexMap::default();
         record.insert("path".to_string(), Value::String(path));
         record.insert("bytes".to_string(), Value::Integer(bytes));
-        results.push(Value::Object(record));
+        results.push(Value::object(record));
     }
     Ok(results)
 }
@@ -2342,10 +2365,10 @@ fn starlark_write_batch(
     for (path, value) in entries {
         let rendered = starlark_render_value(value, format, compact, stream)?;
         let bytes = starlark_write_text(&path, &rendered, parents, base_dir)?;
-        let mut record = IndexMap::new();
+        let mut record = IndexMap::default();
         record.insert("path".to_string(), Value::String(path));
         record.insert("bytes".to_string(), Value::Integer(bytes));
-        results.push(Value::Object(record));
+        results.push(Value::object(record));
     }
     Ok(results)
 }
@@ -3350,6 +3373,17 @@ fn starlark_stat(
     })))
 }
 
+fn starlark_io_error(path: &Path, error: std::io::Error) -> StarlarkBuiltinError {
+    StarlarkBuiltinError::new(AqError::io(Some(path.to_path_buf()), error).to_string())
+}
+
+fn starlark_destination_exists_error(destination: &Path) -> StarlarkBuiltinError {
+    StarlarkBuiltinError::new(format!(
+        "destination `{}` already exists, pass overwrite = True to replace it",
+        destination.display()
+    ))
+}
+
 fn starlark_copy(
     source: &str,
     destination: &str,
@@ -3358,19 +3392,43 @@ fn starlark_copy(
 ) -> Result<i64, StarlarkBuiltinError> {
     let source = resolve_runtime_path(base_dir, source);
     let destination = resolve_runtime_path(base_dir, destination);
-    if destination.exists() && !overwrite {
+    let source_metadata =
+        std::fs::metadata(&source).map_err(|error| starlark_io_error(&source, error))?;
+    if !source_metadata.is_file() {
         return Err(StarlarkBuiltinError::new(format!(
-            "destination `{}` already exists, pass overwrite = True to replace it",
-            destination.display()
+            "aq.copy source `{}` is not a file",
+            source.display()
         )));
     }
-    if destination.exists() && overwrite {
-        starlark_remove_path(&destination, true, false)?;
+    match std::fs::metadata(&destination) {
+        Ok(_) if !overwrite => return Err(starlark_destination_exists_error(&destination)),
+        Ok(metadata) if metadata.is_dir() => {
+            return Err(StarlarkBuiltinError::new(format!(
+                "aq.copy destination `{}` is a directory",
+                destination.display()
+            )))
+        }
+        Ok(_) => {
+            let same = std::fs::canonicalize(&source)
+                .map_err(|error| starlark_io_error(&source, error))?
+                == std::fs::canonicalize(&destination)
+                    .map_err(|error| starlark_io_error(&destination, error))?;
+            if same {
+                return Err(StarlarkBuiltinError::new(format!(
+                    "aq.copy source and destination are the same: `{}`",
+                    destination.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(starlark_io_error(&destination, error)),
     }
-    let bytes = std::fs::copy(&source, &destination).map_err(|error| {
-        StarlarkBuiltinError::new(AqError::io(Some(destination.clone()), error).to_string())
-    })?;
-    i64::try_from(bytes)
+    let bytes = std::fs::read(&source).map_err(|error| starlark_io_error(&source, error))?;
+    write_atomic(&destination, &bytes)
+        .map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
+    std::fs::set_permissions(&destination, source_metadata.permissions())
+        .map_err(|error| starlark_io_error(&destination, error))?;
+    i64::try_from(bytes.len())
         .map_err(|_| StarlarkBuiltinError::new("copied byte count does not fit into i64"))
 }
 
@@ -3382,18 +3440,15 @@ fn starlark_rename(
 ) -> Result<String, StarlarkBuiltinError> {
     let source = resolve_runtime_path(base_dir, source);
     let destination = resolve_runtime_path(base_dir, destination);
-    if destination.exists() && !overwrite {
-        return Err(StarlarkBuiltinError::new(format!(
-            "destination `{}` already exists, pass overwrite = True to replace it",
-            destination.display()
-        )));
+    std::fs::symlink_metadata(&source).map_err(|error| starlark_io_error(&source, error))?;
+    match std::fs::symlink_metadata(&destination) {
+        Ok(_) if !overwrite => return Err(starlark_destination_exists_error(&destination)),
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(starlark_io_error(&destination, error)),
     }
-    if destination.exists() && overwrite {
-        starlark_remove_path(&destination, true, false)?;
-    }
-    std::fs::rename(&source, &destination).map_err(|error| {
-        StarlarkBuiltinError::new(AqError::io(Some(destination.clone()), error).to_string())
-    })?;
+    std::fs::rename(&source, &destination)
+        .map_err(|error| starlark_io_error(&destination, error))?;
     Ok(destination.to_string_lossy().into_owned())
 }
 
@@ -3474,6 +3529,12 @@ fn canonicalize_starlark_path(path: &Path) -> Result<PathBuf, AqError> {
     std::fs::canonicalize(path).map_err(|error| AqError::io(Some(path.to_path_buf()), error))
 }
 
+fn load_disabled_error() -> AqError {
+    AqError::Starlark(
+        "starlark load() is disabled, pass --starlark-filesystem or --starlark-unsafe".to_string(),
+    )
+}
+
 fn load_dependencies(
     ast: &AstModule,
     globals: &Globals,
@@ -3496,10 +3557,7 @@ fn load_dependencies_with_state(
     let mut modules = Vec::new();
     for load in ast.loads() {
         if !context.capabilities.filesystem {
-            return Err(AqError::Starlark(
-                "starlark load() is disabled, pass --starlark-filesystem or --starlark-unsafe"
-                    .to_string(),
-            ));
+            return Err(load_disabled_error());
         }
         let requested = load.module_id;
         let resolved = canonicalize_starlark_path(&resolve_runtime_path(base_dir, requested))?;
@@ -3987,7 +4045,7 @@ fn aq_core(builder: &mut GlobalsBuilder) {
                 "aq.merge_all expects an array of values",
             )));
         };
-        let mut values = values.into_iter();
+        let mut values = Arc::unwrap_or_clone(values).into_vec().into_iter();
         let Some(mut merged) = values.next() else {
             return Err(starlark::Error::new_other(StarlarkBuiltinError::new(
                 "aq.merge_all expects a non-empty array",
@@ -5016,15 +5074,17 @@ mod tests {
             crate::format::InputDocument {
                 value: Value::Integer(1),
                 format: Format::Json,
+                source: None,
             },
             crate::format::InputDocument {
                 value: Value::Integer(2),
                 format: Format::Json,
+                source: None,
             },
         ]);
         assert_eq!(
             value,
-            Value::Array(vec![Value::Integer(1), Value::Integer(2)])
+            Value::array(vec![Value::Integer(1), Value::Integer(2)])
         );
     }
 
@@ -5058,7 +5118,7 @@ mod tests {
         .expect("starlark should run");
         assert_eq!(
             value,
-            Value::Array(vec![
+            Value::array(vec![
                 Value::String("alice".to_string()),
                 Value::String("carol".to_string()),
             ])

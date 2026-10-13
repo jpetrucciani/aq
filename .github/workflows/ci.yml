@@ -12,7 +12,7 @@ jobs:
     name: quality
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -30,7 +30,7 @@ jobs:
     name: docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
       - name: bun install --frozen-lockfile
         run: cd docs && bun install --frozen-lockfile
@@ -47,7 +47,7 @@ jobs:
           - ubuntu-latest
           - macos-14
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - name: cargo build --release --all-features
@@ -57,7 +57,7 @@ jobs:
     name: jq compatibility
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -77,7 +77,7 @@ jobs:
     name: jq upstream compatibility
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: actions/setup-python@v5
         with:
           python-version: '3.x'
@@ -87,6 +87,8 @@ jobs:
         run: cargo build --quiet
       - name: Generate jq upstream compatibility report
         run: python3 scripts/jq_upstream_report.py --json-out jq-upstream-report.json --markdown-out jq-upstream-report.md
+      - name: Generate jq upstream failure report
+        run: python3 scripts/jq_upstream_fail_report.py --json-out jq-upstream-fail-report.json --markdown-out jq-upstream-fail-report.md
       - name: Upload jq upstream compatibility artifacts
         uses: actions/upload-artifact@v4
         with:
@@ -94,3 +96,5 @@ jobs:
           path: |
             jq-upstream-report.json
             jq-upstream-report.md
+            jq-upstream-fail-report.json
+            jq-upstream-fail-report.md

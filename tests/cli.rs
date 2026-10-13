@@ -419,7 +419,15 @@ fn supports_starlark_repl_load_globals_and_format_switching() {
         ":load {}\n:globals\ntriple(x)\n:format yaml\n{{\"ok\": True}}\n:quit\n",
         script.to_string_lossy()
     );
-    let output = run_aq(&["-n", "--starlark-repl", "--compact"], Some(&commands));
+    let output = run_aq(
+        &[
+            "-n",
+            "--starlark-repl",
+            "--starlark-filesystem",
+            "--compact",
+        ],
+        Some(&commands),
+    );
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
@@ -872,6 +880,16 @@ fn supports_tab_output_flag() {
 }
 
 #[test]
+fn writes_jsonl_results_across_output_chunks() {
+    let output = run_aq(&["-n", "-c", "-o", "jsonl", "range(50000)"], None);
+    assert!(output.status.success());
+    let expected = (0..50_000)
+        .map(|number| format!("{number}\n"))
+        .collect::<String>();
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
 fn supports_color_output_flag_for_json() {
     let output = run_aq(
         &["-C", "."],
@@ -887,7 +905,7 @@ fn supports_color_output_flag_for_json() {
 #[test]
 fn supports_color_output_flag_for_toml() {
     let output = run_aq(
-        &["-C", "-f", "toml", "-o", "toml", "."],
+        &["-C", "-p", "toml", "-o", "toml", "."],
         Some("name = \"alice\"\nactive = true\ncount = 2\n"),
     );
     assert!(output.status.success());
@@ -2075,7 +2093,7 @@ fn supports_starlark_clean_k8s_metadata_helper() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"annotations\":{\"team\":\"platform\"}},\"items\":[{\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{\"note\":\"keep-me\"},\"labels\":{\"tier\":\"backend\"},\"name\":\"app-config\",\"namespace\":\"staging\"}}]}\n"
+        "{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{\"annotations\":{\"team\":\"platform\"}},\"items\":[{\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"app-config\",\"namespace\":\"staging\",\"annotations\":{\"note\":\"keep-me\"},\"labels\":{\"tier\":\"backend\"}}}]}\n"
     );
 }
 
@@ -2444,7 +2462,7 @@ fn supports_starlark_example_script_clean_k8s_metadata() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"annotations\":{\"note\":\"keep-me\"},\"labels\":{\"tier\":\"backend\",\"managed-by\":\"aq\"},\"name\":\"app-config\",\"namespace\":\"staging\"}}\n"
+        "{\"apiVersion\":\"v1\",\"kind\":\"ConfigMap\",\"metadata\":{\"name\":\"app-config\",\"namespace\":\"staging\",\"annotations\":{\"note\":\"keep-me\"},\"labels\":{\"tier\":\"backend\",\"managed-by\":\"aq\"}}}\n"
     );
 }
 
@@ -2667,9 +2685,10 @@ fn supports_starlark_example_script_normalize_note_files() {
             "--compact",
         ],
         Some(&format!(
-            "{{\"paths\":[{},{}]}}",
+            "{{\"paths\":[{},{}],\"out_dir\":{}}}",
             starlark_string(&alpha.to_string_lossy()),
             starlark_string(&beta.to_string_lossy()),
+            starlark_string(&directory.join("out").to_string_lossy()),
         )),
     );
     assert!(output.status.success());
@@ -2679,10 +2698,15 @@ fn supports_starlark_example_script_normalize_note_files() {
     assert_eq!(parsed.as_array().expect("array").len(), 2);
     assert_eq!(
         fs::read_to_string(&alpha).expect("alpha should read"),
+        "alpha\n"
+    );
+    assert_eq!(
+        fs::read_to_string(directory.join("out").join("alpha.txt"))
+            .expect("alpha copy should read"),
         "# Source: alpha.txt\n\nALPHA\n"
     );
     assert_eq!(
-        fs::read_to_string(&beta).expect("beta should read"),
+        fs::read_to_string(directory.join("out").join("beta.txt")).expect("beta copy should read"),
         "# Source: beta.txt\n\nBETA\n"
     );
 }
@@ -2950,7 +2974,7 @@ fn preserves_original_file_when_in_place_query_fails() {
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
-    assert!(stderr.contains("cannot index object with [0]"));
+    assert!(stderr.contains("Cannot index object with number (0)"));
     assert_eq!(
         fs::read_to_string(&path).expect("file should read"),
         original
@@ -3380,17 +3404,17 @@ fn supports_table_output_with_right_aligned_numeric_columns() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "name   count  score\n-----  -----  -----\nalice     12  3.5\nbob        2  42\n"
+        "name   count  score\n-----  -----  -----\nalice     12    3.5\nbob        2     42\n"
     );
 }
 
 #[test]
 fn rejects_table_input_format() {
     let output = run_aq(&["--input-format", "table", "."], Some("name,alice\n"));
-    assert!(!output.status.success());
+    assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8(output.stderr)
         .expect("stderr should be utf8")
-        .contains("table is an output-only format"));
+        .contains("invalid value 'table'"));
 }
 
 #[test]
@@ -3413,6 +3437,83 @@ fn reads_identity_from_stdin() {
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
         "{\n  \"name\": \"alice\"\n}\n"
     );
+}
+
+#[test]
+fn plain_identity_preserves_jsonl_order_slurp_and_null_input() {
+    let input = "{\"id\":1}\nfalse\nnull\n";
+
+    let records = run_aq(
+        &["-p", "jsonl", "-o", "jsonl", "-c", "-e", "."],
+        Some(input),
+    );
+    assert_eq!(records.status.code(), Some(1));
+    assert_eq!(records.stdout, input.as_bytes());
+
+    let slurped = run_aq(&["-p", "jsonl", "-o", "json", "-c", "-s", "."], Some(input));
+    assert!(slurped.status.success());
+    assert_eq!(slurped.stdout, b"[{\"id\":1},false,null]\n");
+
+    let null_input = run_aq(
+        &["-p", "jsonl", "-o", "json", "-c", "-s", "-n", "."],
+        Some(input),
+    );
+    assert!(null_input.status.success());
+    assert_eq!(null_input.stdout, b"null\n");
+}
+
+#[test]
+fn jsonl_file_and_stdin_preserve_blank_lines_and_error_positions() {
+    let input = "\u{feff}\n{\"id\":\"🦀\"}\n\n{\"id\":2}\n";
+    let file = temp_file("bom-and-blank-lines.jsonl", input);
+    let path = file.to_str().expect("temp path should be utf8");
+
+    let stdin_output = run_aq(&["-p", "jsonl", "-o", "jsonl", "-c", "."], Some(input));
+    let file_output = run_aq(&["-p", "jsonl", "-o", "jsonl", "-c", ".", path], None);
+    for output in [stdin_output, file_output] {
+        assert!(output.status.success());
+        assert_eq!(output.stdout, "{\"id\":\"🦀\"}\n{\"id\":2}\n".as_bytes());
+    }
+
+    let malformed = "{\"id\":1}\n\n{\"id\":}\n";
+    fs::write(&file, malformed).expect("temp file should update");
+    let stdin_error = run_aq(&["-p", "jsonl", "-c", "."], Some(malformed));
+    let file_error = run_aq(&["-p", "jsonl", "-c", ".", path], None);
+    for output in [stdin_error, file_error] {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
+        assert!(stderr.contains("line 3:"), "{stderr}");
+    }
+
+    fs::remove_file(file).expect("temp file should be removed");
+}
+
+#[test]
+fn owned_document_evaluation_preserves_output_before_late_error() {
+    let output = run_aq(
+        &[
+            "-p",
+            "jsonl",
+            "-o",
+            "json",
+            "-c",
+            "if . == 0 then error(\"boom\") else . end",
+        ],
+        Some("1\n0\n"),
+    );
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(output.stdout, b"1\n");
+    assert_eq!(output.stderr, b"boom\n");
+}
+
+#[test]
+fn owned_document_evaluation_keeps_input_consumption_order() {
+    let output = run_aq(
+        &["-p", "jsonl", "-o", "json", "-c", "[., input]"],
+        Some("1\n2\n3\n4\n"),
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"[1,2]\n[3,4]\n");
 }
 
 #[test]
@@ -3767,7 +3868,7 @@ fn supports_has_builtin() {
     assert!(array_output.status.success());
     assert_eq!(
         String::from_utf8(array_output.stdout).expect("stdout should be utf8"),
-        "false\ntrue\nfalse\n"
+        "false\ntrue\ntrue\n"
     );
 }
 
@@ -5112,12 +5213,12 @@ fn rejects_invalid_date_inputs() {
     let output = run_aq(&["-n", "null | todate"], None);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
-    assert!(stderr.contains("todate is not defined for null"));
+    assert!(stderr.contains("strftime/1 requires parsed datetime inputs"));
 
     let output = run_aq(&["-n", "\"x\" | fromdate"], None);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
-    assert!(stderr.contains("date \"x\" does not match format"));
+    assert!(stderr.contains("date \"x\" is not a valid ISO 8601 datetime"));
 
     let output = run_aq(
         &[
@@ -5413,7 +5514,7 @@ fn supports_positive_lookahead_gsub() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "quux\n"
+        "\"quux\"\n"
     );
 }
 
@@ -5516,7 +5617,7 @@ fn rejects_invalid_regex_builtin() {
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
-    assert!(stderr.contains("sub does not support regex flag `z`"));
+    assert!(stderr.contains("z is not a valid modifier string"));
 }
 
 #[test]
@@ -6652,7 +6753,7 @@ fn supports_jq_nonstandard_json_numbers() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "'Invalid string literal; expected \", but got '' at line 1, column 5 (while parsing ''{''a'': 123}'')'\n"
+        "\"Invalid string literal; expected \\\", but got ' at line 1, column 5 (while parsing '{'a': 123}')\"\n"
     );
 }
 
@@ -6748,7 +6849,7 @@ fn supports_dynamic_slice_bounds() {
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
-        "正\n"
+        "\"正\"\n"
     );
 
     let output = run_aq(&[".[1.5:3.5]", "--compact"], Some(r#"[0,1,2,3,4]"#));
@@ -7070,7 +7171,7 @@ fn supports_sniffed_jsonl_input_from_stdin() {
 #[test]
 fn supports_jsonl_streaming() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", ".name", "--compact"],
+        &["--line-stream", "-p", "jsonl", ".name", "--compact"],
         Some("{\"name\":\"alice\"}\n{\"name\":\"bob\"}\n"),
     );
     assert!(output.status.success());
@@ -7083,7 +7184,7 @@ fn supports_jsonl_streaming() {
 #[test]
 fn supports_jsonl_streaming_with_sniffed_stdin() {
     let output = run_aq(
-        &["--stream", ".name", "--compact"],
+        &["--line-stream", ".name", "--compact"],
         Some("{\"name\":\"alice\"}\n{\"name\":\"bob\"}\n"),
     );
     assert!(output.status.success());
@@ -7096,7 +7197,7 @@ fn supports_jsonl_streaming_with_sniffed_stdin() {
 #[test]
 fn supports_jsonl_streaming_with_explicit_stdin_sentinel() {
     let output = run_aq(
-        &["--stream", ".name", "--compact", "-"],
+        &["--line-stream", ".name", "--compact", "-"],
         Some("{\"name\":\"alice\"}\n{\"name\":\"bob\"}\n"),
     );
     assert!(output.status.success());
@@ -7129,7 +7230,7 @@ fn supports_jsonl_streaming_from_single_record_jsonl_file() {
     let input = temp_file("single-record.jsonl", "{\"name\":\"alice\"}\n");
     let output = run_aq(
         &[
-            "--stream",
+            "--line-stream",
             ".name",
             input.to_str().expect("path should be utf8"),
         ],
@@ -7144,7 +7245,7 @@ fn supports_jsonl_streaming_from_single_record_jsonl_file() {
 
 #[test]
 fn supports_raw_input_streaming() {
-    let output = run_aq(&["--stream", "-R", "-r", "."], Some("alice\nbob\n"));
+    let output = run_aq(&["--line-stream", "-R", "-r", "."], Some("alice\nbob\n"));
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
@@ -7155,7 +7256,7 @@ fn supports_raw_input_streaming() {
 #[test]
 fn supports_jsonl_streaming_csv_output() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "-o", "csv", "[.name]"],
+        &["--line-stream", "-p", "jsonl", "-o", "csv", "[.name]"],
         Some("{\"name\":\"alice\"}\n{\"name\":\"bob\"}\n"),
     );
     assert!(output.status.success());
@@ -7168,7 +7269,12 @@ fn supports_jsonl_streaming_csv_output() {
 #[test]
 fn supports_streaming_per_record_reduce() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "reduce .[] as $x (0; . + $x)"],
+        &[
+            "--line-stream",
+            "-p",
+            "jsonl",
+            "reduce .[] as $x (0; . + $x)",
+        ],
         Some("[1,2]\n[3,4]\n"),
     );
     assert!(output.status.success());
@@ -7181,7 +7287,7 @@ fn supports_streaming_per_record_reduce() {
 #[test]
 fn supports_streaming_per_record_group_by() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "group_by(.)", "--compact"],
+        &["--line-stream", "-p", "jsonl", "group_by(.)", "--compact"],
         Some("[1,2,1]\n[3,3,2]\n"),
     );
     assert!(output.status.success());
@@ -7195,8 +7301,8 @@ fn supports_streaming_per_record_group_by() {
 fn supports_streaming_with_args() {
     let output = run_aq(
         &[
-            "--stream",
-            "-f",
+            "--line-stream",
+            "-p",
             "jsonl",
             "--args",
             "$ARGS.positional[0]",
@@ -7215,8 +7321,8 @@ fn supports_streaming_with_args() {
 fn supports_streaming_with_jsonargs() {
     let output = run_aq(
         &[
-            "--stream",
-            "-f",
+            "--line-stream",
+            "-p",
             "jsonl",
             "--jsonargs",
             "$ARGS.positional[0]",
@@ -7233,55 +7339,55 @@ fn supports_streaming_with_jsonargs() {
 
 #[test]
 fn stream_rejects_input_builtin_queries() {
-    let output = run_aq(&["--stream", "input"], Some("{\"name\":\"alice\"}\n"));
+    let output = run_aq(&["--line-stream", "input"], Some("{\"name\":\"alice\"}\n"));
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("use `input`"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn stream_rejects_inputs_builtin_in_nested_definitions() {
     let output = run_aq(
-        &["--stream", "def rest: inputs; rest"],
+        &["--line-stream", "def rest: inputs; rest"],
         Some("{\"name\":\"alice\"}\n"),
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("use `inputs`"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn stream_rejects_slurp() {
-    let output = run_aq(&["--stream", "--slurp", "."], Some("{}"));
+    let output = run_aq(&["--line-stream", "--slurp", "."], Some("{}"));
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
-    assert!(stderr.contains("cannot combine --stream with --slurp"));
+    assert!(stderr.contains("cannot combine --line-stream with --slurp"));
 }
 
 #[test]
 fn stream_rejects_null_input() {
-    let output = run_aq(&["--stream", "-n", "."], None);
+    let output = run_aq(&["--line-stream", "-n", "."], None);
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("does not support --null-input"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn stream_rejects_non_line_oriented_input() {
-    let output = run_aq(&["--stream", "."], Some("{\"name\":\"alice\"}"));
+    let output = run_aq(&["--line-stream", "."], Some("{\"name\":\"alice\"}"));
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("supports only jsonl input or --raw-input"));
-    assert!(stderr.contains("rerun without --stream"));
-    assert!(stderr.contains("pass -f jsonl"));
+    assert!(stderr.contains("rerun without --line-stream"));
+    assert!(stderr.contains("pass -p jsonl"));
 }
 
 #[test]
 fn stream_rejects_csv_input_with_actionable_hint() {
-    let output = run_aq(&["--stream", "-f", "csv", "."], Some("alice,admin\n"));
+    let output = run_aq(&["--line-stream", "-p", "csv", "."], Some("alice,admin\n"));
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("supports only jsonl input or --raw-input"));
@@ -7291,7 +7397,7 @@ fn stream_rejects_csv_input_with_actionable_hint() {
 
 #[test]
 fn stream_ignores_blank_only_input() {
-    let output = run_aq(&["--stream", "."], Some("\n \n\t\n"));
+    let output = run_aq(&["--line-stream", "."], Some("\n \n\t\n"));
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
@@ -7302,7 +7408,7 @@ fn stream_ignores_blank_only_input() {
 #[test]
 fn stream_reports_jsonl_parse_line_numbers() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "."],
+        &["--line-stream", "-p", "jsonl", "."],
         Some("{\"name\":\"alice\"}\n{\"name\":\n"),
     );
     assert!(!output.status.success());
@@ -7315,7 +7421,7 @@ fn stream_reports_unsupported_input_file_context() {
     let input = temp_file("plain-json.json", "{\"name\":\"alice\"}\n");
     let output = run_aq(
         &[
-            "--stream",
+            "--line-stream",
             ".",
             input.to_str().expect("path should be utf8"),
         ],
@@ -7325,7 +7431,7 @@ fn stream_reports_unsupported_input_file_context() {
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("supports only jsonl input or --raw-input"));
     assert!(stderr.contains("plain-json.json"));
-    assert!(stderr.contains("pass -f jsonl"));
+    assert!(stderr.contains("pass -p jsonl"));
 }
 
 #[test]
@@ -7333,8 +7439,8 @@ fn stream_reports_jsonl_parse_file_context() {
     let input = temp_file("bad-stream.jsonl", "{\"name\":\"alice\"}\n{\"name\":\n");
     let output = run_aq(
         &[
-            "--stream",
-            "-f",
+            "--line-stream",
+            "-p",
             "jsonl",
             ".",
             input.to_str().expect("path should be utf8"),
@@ -7353,8 +7459,8 @@ fn stream_reports_output_error_file_context() {
     let input = temp_file("bad-output.jsonl", "{\"name\":\"alice\"}\n");
     let output = run_aq(
         &[
-            "--stream",
-            "-f",
+            "--line-stream",
+            "-p",
             "jsonl",
             "-o",
             "csv",
@@ -7374,42 +7480,42 @@ fn stream_reports_output_error_file_context() {
 #[test]
 fn stream_rejects_yaml_output() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "-o", "yaml", "."],
+        &["--line-stream", "-p", "jsonl", "-o", "yaml", "."],
         Some("{\"name\":\"alice\"}\n"),
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("does not support yaml output"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn stream_rejects_toml_output() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "-o", "toml", "."],
+        &["--line-stream", "-p", "jsonl", "-o", "toml", "."],
         Some("{\"name\":\"alice\"}\n"),
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("does not support toml output"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn stream_rejects_table_output() {
     let output = run_aq(
-        &["--stream", "-f", "jsonl", "-o", "table", "."],
+        &["--line-stream", "-p", "jsonl", "-o", "table", "."],
         Some("{\"name\":\"alice\"}\n"),
     );
     assert!(!output.status.success());
     let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
     assert!(stderr.contains("does not support table output"));
-    assert!(stderr.contains("rerun without --stream"));
+    assert!(stderr.contains("rerun without --line-stream"));
 }
 
 #[test]
 fn supports_yaml_input() {
-    let output = run_aq(&["-f", "yaml", ".name"], Some("name: alice\n"));
+    let output = run_aq(&["-p", "yaml", ".name"], Some("name: alice\n"));
     assert!(output.status.success());
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
@@ -7421,7 +7527,7 @@ fn supports_yaml_input() {
 fn supports_toml_input() {
     let output = run_aq(
         &[
-            "-f",
+            "-p",
             "toml",
             "--output-format",
             "json",
@@ -7497,7 +7603,7 @@ fn compact_output_condenses_json() {
 #[test]
 fn pretty_prints_multiple_json_results_when_not_compact() {
     let output = run_aq(
-        &["-f", "jsonl", "-o", "json", "."],
+        &["-p", "jsonl", "-o", "json", "."],
         Some("{\"a\":1}\n{\"b\":2}\n"),
     );
     assert!(output.status.success());
@@ -7813,7 +7919,7 @@ fn reports_jq_style_truncated_type_errors() {
     );
 
     let output = run_aq(
-        &["-f", "json", "-r", "try (. + \"x\") catch ."],
+        &["-p", "json", "-r", "try (. + \"x\") catch ."],
         Some("123456789012345678901234567890"),
     );
     assert!(output.status.success());
@@ -7830,5 +7936,824 @@ fn supports_jq_isempty_short_circuit() {
     assert_eq!(
         String::from_utf8(output.stdout).expect("stdout should be utf8"),
         "false\n"
+    );
+}
+
+#[test]
+fn in_place_keeps_yaml_that_also_looks_like_csv_or_toml() {
+    let csv_like = temp_file("csv-like.yaml", "tags: a, b\nlist: c, d\n");
+    let toml_like = temp_file("toml-like.yaml", "a: x = 1\n");
+    for (path, expected) in [
+        (&csv_like, "tags: a, b\nlist: c, d\n"),
+        (&toml_like, "a: x = 1\n"),
+    ] {
+        let output = run_aq(
+            &["-i", ".", path.to_str().expect("path should be utf8")],
+            None,
+        );
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty());
+        assert_eq!(
+            fs::read_to_string(path).expect("file should read"),
+            expected
+        );
+        fs::remove_file(path).expect("temp should delete");
+    }
+}
+
+#[test]
+fn reuses_sniffed_json_only_when_the_extension_format_fails() {
+    let duplicate_keys = temp_file("duplicate-keys.yaml", "{\"a\":1,\"a\":2}\n");
+    let output = run_aq(
+        &[
+            "-c",
+            ".",
+            duplicate_keys.to_str().expect("path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"{\"a\":2}\n");
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
+    assert!(stderr.contains("detected content as json, falling back from yaml"));
+    fs::remove_file(duplicate_keys).expect("temp should delete");
+
+    let scalar = temp_file("scalar.json", "\"x\"\n");
+    let output = run_aq(&[".", scalar.to_str().expect("path should be utf8")], None);
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    assert_eq!(output.stdout, b"\"x\"\n");
+    fs::remove_file(scalar).expect("temp should delete");
+}
+
+#[cfg(unix)]
+#[test]
+fn in_place_writes_through_symlinks_and_keeps_target_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = temp_dir("in-place-symlink");
+    let target = dir.join("target.json");
+    let link = dir.join("link.json");
+    fs::write(&target, "{\"a\":1}\n").expect("target should write");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600))
+        .expect("permissions should set");
+    std::os::unix::fs::symlink(&target, &link).expect("symlink should create");
+
+    let output = run_aq(
+        &[
+            "-i",
+            "-c",
+            ".a = 2",
+            link.to_str().expect("path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success());
+    assert!(fs::symlink_metadata(&link)
+        .expect("link should exist")
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(&target).expect("target should read"),
+        "{\"a\":2}\n"
+    );
+    let mode = fs::metadata(&target)
+        .expect("target should exist")
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    fs::remove_dir_all(dir).expect("temp dir should delete");
+}
+
+#[test]
+fn in_place_failure_in_any_file_leaves_every_file_untouched() {
+    let first = temp_file("first.json", "{\"a\":1}\n");
+    let second = temp_file("second.json", "{\"a\":\"x\"}\n");
+    let output = run_aq(
+        &[
+            "-i",
+            ".a += 1",
+            first.to_str().expect("path should be utf8"),
+            second.to_str().expect("path should be utf8"),
+        ],
+        None,
+    );
+    assert_eq!(output.status.code(), Some(5));
+    assert_eq!(
+        fs::read_to_string(&first).expect("file should read"),
+        "{\"a\":1}\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&second).expect("file should read"),
+        "{\"a\":\"x\"}\n"
+    );
+    fs::remove_file(first).expect("temp should delete");
+    fs::remove_file(second).expect("temp should delete");
+}
+
+#[test]
+fn in_place_rejects_zero_results_for_yaml() {
+    let path = temp_file("zero.yaml", "a: 1\n");
+    let output = run_aq(
+        &["-i", "empty", path.to_str().expect("path should be utf8")],
+        None,
+    );
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
+    assert!(
+        stderr.contains("--in-place produced no results"),
+        "{stderr}"
+    );
+    assert_eq!(
+        fs::read_to_string(&path).expect("file should read"),
+        "a: 1\n"
+    );
+    fs::remove_file(path).expect("temp should delete");
+}
+
+#[test]
+fn reads_yaml_and_toml_non_finite_floats() {
+    let yaml = run_aq(
+        &["-p", "yaml", "-o", "json", "-c", "."],
+        Some("a: .inf\nb: -.inf\nc: .nan\n"),
+    );
+    assert!(yaml.status.success());
+    assert_eq!(
+        yaml.stdout,
+        b"{\"a\":1.7976931348623157e+308,\"b\":-1.7976931348623157e+308,\"c\":null}\n"
+    );
+
+    let toml = run_aq(
+        &["-p", "toml", "-o", "toml", "."],
+        Some("a = inf\nb = -inf\nc = nan\n"),
+    );
+    assert!(toml.status.success());
+    assert_eq!(toml.stdout, b"a = inf\nb = -inf\nc = nan\n");
+}
+
+#[test]
+fn preserves_toml_float_literals() {
+    let toml = run_aq(&["-p", "toml", "."], Some("a = 1.0\nb = 1.5\n"));
+    assert!(toml.status.success());
+    assert_eq!(toml.stdout, b"a = 1.0\nb = 1.5\n");
+
+    let json = run_aq(
+        &["-p", "toml", "-o", "json", "-c", "."],
+        Some("a = 1.0\nb = 1e300\n"),
+    );
+    assert!(json.status.success());
+    assert_eq!(json.stdout, b"{\"a\":1.0,\"b\":1E+300}\n");
+}
+
+#[test]
+fn round_trips_toml_local_dates_and_times() {
+    let input = "ldt = 1979-05-27T07:32:00\nt = 07:32:00\n";
+    let toml = run_aq(&["-p", "toml", "."], Some(input));
+    assert!(toml.status.success());
+    assert_eq!(toml.stdout, input.as_bytes());
+
+    let json = run_aq(&["-p", "toml", "-o", "json", "-c", "."], Some(input));
+    assert!(json.status.success());
+    assert_eq!(
+        json.stdout,
+        b"{\"ldt\":\"1979-05-27T07:32:00\",\"t\":\"07:32:00\"}\n"
+    );
+}
+
+#[test]
+fn stringifies_scalar_yaml_mapping_keys() {
+    let output = run_aq(
+        &["-p", "yaml", "-o", "json", "-c", "."],
+        Some("responses: {200: ok, true: yes, ~: none}\n"),
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        output.stdout,
+        b"{\"responses\":{\"200\":\"ok\",\"true\":\"yes\",\"null\":\"none\"}}\n"
+    );
+}
+
+#[test]
+fn exits_zero_without_stderr_when_stdout_closes_early() {
+    use std::io::Read;
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aq"))
+        .args(["-n", "range(1000000)"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("aq should spawn");
+    let mut stdout = child.stdout.take().expect("stdout should be piped");
+    let mut first = [0_u8; 2];
+    stdout
+        .read_exact(&mut first)
+        .expect("aq should write output");
+    drop(stdout);
+    let output = child.wait_with_output().expect("aq should exit");
+    assert_eq!(output.status.code(), Some(0));
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn formats_io_errors_with_plain_paths() {
+    let output = run_aq(&[".", "/nonexistent/aq-missing.json"], None);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
+    assert!(
+        stderr.starts_with("I/O error for /nonexistent/aq-missing.json: "),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn null_input_does_not_wait_for_stdin() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_aq"))
+        .args(["-n", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("aq should spawn");
+    let stdin = child.stdin.take();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().expect("aq should be waitable").is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            panic!("aq -n waited for stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    drop(stdin);
+    let output = child.wait_with_output().expect("aq should exit");
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"1\n");
+}
+
+#[test]
+fn reads_whitespace_separated_json_value_streams() {
+    let lines = run_aq(&["."], Some("1\n2\n3\n"));
+    assert!(lines.status.success());
+    assert_eq!(lines.stdout, b"1\n2\n3\n");
+
+    let concatenated = run_aq(&["-p", "json", "-c", "."], Some("{\"a\":1} {\"a\":2}"));
+    assert!(concatenated.status.success());
+    assert_eq!(concatenated.stdout, b"{\"a\":1}\n{\"a\":2}\n");
+}
+
+#[test]
+fn writes_sorted_jsonl_results_across_output_chunks() {
+    let output = run_aq(
+        &["-n", "-S", "-o", "jsonl", "range(30000) | {b: ., a: .}"],
+        None,
+    );
+    assert!(output.status.success());
+    let expected = (0..30_000)
+        .map(|number| format!("{{\"a\":{number},\"b\":{number}}}\n"))
+        .collect::<String>();
+    assert_eq!(output.stdout, expected.as_bytes());
+}
+
+#[test]
+fn starlark_copy_overwrite_never_destroys_destination_on_invalid_source() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let directory = temp_dir("starlark-copy-overwrite");
+    fs::write(directory.join("keep.txt"), "keep").expect("file should write");
+    fs::create_dir(directory.join("dir")).expect("dir should create");
+    fs::write(directory.join("dir").join("inner.txt"), "inner").expect("file should write");
+    for program in [
+        "aq.copy(\"keep.txt\", \"keep.txt\", overwrite = True)",
+        "aq.copy(\"missing.txt\", \"keep.txt\", overwrite = True)",
+        "aq.copy(\"keep.txt\", \"dir\", overwrite = True)",
+        "aq.rename(\"missing.txt\", \"keep.txt\", overwrite = True)",
+    ] {
+        let output = run_aq_in_dir(
+            &["-n", "--starlark-filesystem", "--starlark", program],
+            None,
+            &directory,
+        );
+        assert!(!output.status.success(), "{program} should fail");
+    }
+    assert_eq!(
+        fs::read_to_string(directory.join("keep.txt")).expect("keep should survive"),
+        "keep"
+    );
+    assert_eq!(
+        fs::read_to_string(directory.join("dir").join("inner.txt")).expect("dir should survive"),
+        "inner"
+    );
+    fs::remove_dir_all(directory).expect("temp dir should clean up");
+}
+
+#[test]
+fn starlark_repl_load_requires_filesystem_capability() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let script = temp_file("repl-load-gated.star", "x = 4\n");
+    let commands = format!(":load {}\nx\n:quit\n", script.to_string_lossy());
+    let output = run_aq(&["-n", "--starlark-repl"], Some(&commands));
+    let stderr = String::from_utf8(output.stderr).expect("stderr should be utf8");
+    assert!(stderr.contains("starlark load() is disabled"), "{stderr}");
+    assert!(!String::from_utf8(output.stdout)
+        .expect("stdout should be utf8")
+        .contains('4'));
+    fs::remove_file(script).expect("script should clean up");
+}
+
+#[test]
+fn starlark_preserves_big_integers_both_ways() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "-c",
+            "--starlark",
+            "[data[\"n\"], data[\"n\"] + 1, 1 << 70]",
+        ],
+        Some("{\"n\":12345678901234567890}"),
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "[12345678901234567890,12345678901234567891,1180591620717411303424]\n"
+    );
+}
+
+#[test]
+fn starlark_non_finite_floats_are_not_null() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "-n",
+            "--starlark",
+            "[float(\"inf\"), float(\"nan\")]",
+            "--output-format",
+            "yaml",
+        ],
+        None,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "- .inf\n- .nan\n"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn starlark_write_text_writes_through_symlinks() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let directory = temp_dir("starlark-write-symlink");
+    fs::write(directory.join("target.txt"), "old").expect("file should write");
+    std::os::unix::fs::symlink("target.txt", directory.join("link.txt"))
+        .expect("symlink should create");
+    let output = run_aq_in_dir(
+        &[
+            "-n",
+            "--starlark-filesystem",
+            "--starlark",
+            "aq.write_text(\"link.txt\", \"new\")",
+        ],
+        None,
+        &directory,
+    );
+    assert!(output.status.success());
+    assert!(fs::symlink_metadata(directory.join("link.txt"))
+        .expect("link should exist")
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_to_string(directory.join("target.txt")).expect("target should read"),
+        "new"
+    );
+    fs::remove_dir_all(directory).expect("temp dir should clean up");
+}
+
+#[test]
+fn matches_jq_engine_semantics() {
+    // Expected outputs come from jq 1.8.2 (`jq -nc`). Each row pins one engine
+    // fix: ordering, reduce/foreach state, path(), lazy generators, capture,
+    // integer overflow, `%`, optional lookups, regex flags and smaller builtins.
+    let cases: &[(&str, &str)] = &[
+        (
+            "[null < false, false < true, true < 0, 0 < \"a\", \"a\" < [], [] < {}, [1] < [2], {\"a\":2} < {\"a\":1,\"b\":0}, nan < 1]",
+            "[true,true,true,true,true,true,true,true,true]\n",
+        ),
+        (
+            "[{\"x\":null} | select(.x > 5)], (null | [until(. > 4; . + 1)])",
+            "[]\n[5]\n",
+        ),
+        (
+            "[reduce (1,2) as $x (0; ., 10), reduce (1,2) as $x (0; empty)], [foreach (1,2) as $x (0; (., 10); .)]",
+            "[10,null]\n[0,10,10,10]\n",
+        ),
+        (
+            "([1,2] | first(.[]) |= 9), ({\"a\":1} | (.a // .b) |= 5), [path(def f: .a; f), path(if .a then .b else .c end), path(.[1:]), path(label $f | .a, break $f)]",
+            "[9,2]\n{\"a\":5}\n[[\"a\"],[\"c\"],[{\"start\":1,\"end\":null}],[\"a\"]]\n",
+        ),
+        (
+            "[limit(3; repeat(1)), first(repeat(2)), isempty(repeat(1)), (def g: 1, g; first(g)), limit(2; 1 | recurse(. + 1))], [label $o | 1 | recurse(. + 1) | if . > 3 then break $o else . end]",
+            "[1,1,1,2,false,1,1,2]\n[1,2,3]\n",
+        ),
+        (
+            "(\"a1 b2\" | [capture(\"(?<l>[a-z])(?<d>[0-9])\"; \"g\")]), (\"zz\" | [capture(\"(?<a>[0-9])\")])",
+            "[{\"l\":\"a\",\"d\":\"1\"},{\"l\":\"b\",\"d\":\"2\"}]\n[]\n",
+        ),
+        (
+            "[(-9223372036854775807 - 1) % -1, ((-9223372036854775807 - 1) / -1 > 0), (9007199254740993 * 9007199254740993 > 0)]",
+            "[0,true,true]\n",
+        ),
+        (
+            "[5 % 2.5, 5.5 % 2, -5 % 3, 5 % -3, 12345678901234567890123 % 10, (try (1 % 0.5) catch \"zero\")]",
+            "[1,1,-2,2,7,\"zero\"]\n",
+        ),
+        (
+            "[[1] | .[\"a\"]?], ([1] | .[\"a\"]? // 5), [{\"x\":[1]} | .x[\"a\"]?]",
+            "[]\n5\n[]\n",
+        ),
+        (
+            "\"a\\nb\" | [test(\"a.b\"; \"s\"), test(\"a.b\"; \"p\"), test(\"^b\"), (try test(\"a\"; \"q\") catch .)]",
+            "[false,true,false,\"q is not a valid modifier string\"]\n",
+        ),
+        (
+            "[[1,2] | has(-1), has(1.5)], [select(true, true)], (1425599621 | gmtime | todate), (\"abc\" | .[:1e300]), ([infinite] | tojson), (\"aGk==\" | @base64d)",
+            "[false,true]\n[null,null]\n\"2015-03-05T23:53:41Z\"\n\"abc\"\n\"[1.7976931348623157e+308]\"\n\"hi\"\n",
+        ),
+        (
+            "[[2015,14,5,23,51,47,4,63] | mktime], [8 | isinfinite, isnormal, frexp, significand, exp10], {@base64 \"k\": 1}, input_filename, ({\"a\":\"x\",\"b\":1} | join(\"-\")), (try range(\"a\") catch .)",
+            "[1457221907]\n[false,true,[0.5,4],1,100000000]\n{\"k\":1}\nnull\n\"x-1\"\n\"Range bounds and step must be numeric\"\n",
+        ),
+    ];
+    for (query, expected) in cases {
+        let output = run_aq(&["-n", "-c", query], None);
+        assert!(
+            output.status.success(),
+            "{query} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8(output.stdout).expect("stdout should be utf8"),
+            *expected,
+            "{query}"
+        );
+    }
+}
+
+#[test]
+fn keeps_outputs_produced_before_an_error_inside_a_stage() {
+    let output = run_aq(&["-n", "-c", "1 | (2, error(\"x\"))"], None);
+    assert!(!output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "2\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains('x'));
+}
+
+#[test]
+fn reports_runaway_recursion_and_nesting_as_errors() {
+    let output = run_aq(
+        &["-n", "def f: if . > 500 then . else (. + 1 | f) end; 0 | f"],
+        None,
+    );
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "501\n"
+    );
+
+    // Not a tail call: the `+ 1` runs after `f` returns, so the stack grows.
+    let output = run_aq(&["-n", "def f: (. + 1 | f) + 1; 0 | f"], None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("recursion is too deep"));
+
+    let nested = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+    let output = run_aq(&["-n", &nested], None);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("nested too deeply"));
+}
+
+#[test]
+fn null_input_reads_files_through_inputs_with_filenames() {
+    let edit = fixture_path("edit.json");
+    let single = fixture_path("roundtrip_single.json");
+    let edit = edit.to_str().expect("fixture path should be utf8");
+    let single = single.to_str().expect("fixture path should be utf8");
+    let output = run_aq(
+        &["-n", "-c", "[inputs | input_filename]", edit, single],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        format!("[\"{edit}\",\"{single}\"]\n")
+    );
+}
+
+#[test]
+fn strftime_prints_unknown_conversions_and_rejects_huge_results() {
+    let output = run_aq(
+        &[
+            "-n",
+            "-c",
+            "0 | strftime(\"%Q %Y %\"), (try strftime(\"%c\" * 10) catch .)",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "\"%Q 1970 %\"\n\"strftime/1: result too long\"\n"
+    );
+}
+
+#[test]
+fn input_filename_names_stdin_like_jq() {
+    let output = run_aq(
+        &["-n", "-c", "input_filename, (input | input_filename)"],
+        Some("1\n"),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "null\n\"<stdin>\"\n"
+    );
+}
+
+#[test]
+fn json_stream_prints_results_before_a_later_parse_error() {
+    let output = run_aq(&["-c", ".a"], Some("{\"a\":1}\n{\"a\":2}\n{bad\n"));
+    assert_eq!(output.status.code(), Some(5), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "1\n2\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("line 3"));
+}
+
+#[test]
+fn unnamed_yaml_stream_of_flow_sequences_stays_yaml() {
+    let output = run_aq(&["-o", "json", "-c", "."], Some("[1, 2]\n---\n[3]\n"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "[1,2]\n[3]\n"
+    );
+}
+
+#[test]
+fn fromjson_accepts_nesting_past_serde_default_limit() {
+    let nested = format!("{}1{}", "{\"a\":".repeat(200), "}".repeat(200));
+    let output = run_aq(&["-R", "-c", "fromjson | type"], Some(&nested));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "\"object\"\n"
+    );
+}
+
+#[test]
+fn computed_integral_floats_print_as_integers() {
+    let output = run_aq(
+        &["-n", "-c", "(0 + 12.5) * 2, ([(0 + 0.5) * 2] | tojson)"],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "25\n\"[1]\"\n"
+    );
+}
+
+#[test]
+fn arithmetic_update_assignment_yields_one_result_per_right_value() {
+    let output = run_aq(&["-c", "(.a, .b) += (10, 20)"], Some("{\"a\":1,\"b\":2}"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "{\"a\":11,\"b\":12}\n{\"a\":21,\"b\":22}\n"
+    );
+
+    let empty = run_aq(&["-c", ".a += empty"], Some("{\"a\":1}"));
+    assert!(empty.status.success(), "{empty:?}");
+    assert!(empty.stdout.is_empty(), "{empty:?}");
+}
+
+/// JSONL past the parallel threshold, so it is evaluated on several threads.
+fn large_jsonl() -> String {
+    (0..100_000)
+        .map(|id| format!("{{\"id\":{id},\"pad\":\"{}\"}}\n", "x".repeat(40)))
+        .collect()
+}
+
+#[test]
+fn large_jsonl_results_keep_input_order() {
+    let output = run_aq(
+        &["-c", "select(.id % 25000 == 0) | .id"],
+        Some(&large_jsonl()),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "0\n25000\n50000\n75000\n"
+    );
+}
+
+#[test]
+fn large_jsonl_reports_an_input_error_in_order_and_continues() {
+    let output = run_aq(
+        &[
+            "-c",
+            "if .id == 60000 then error(\"stop\") elif .id % 20000 == 0 then .id else empty end",
+        ],
+        Some(&large_jsonl()),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("stdout should be utf8"),
+        "0\n20000\n40000\n80000\n"
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "stop\n");
+}
+
+#[test]
+fn runtime_error_on_an_input_moves_on_to_the_next() {
+    let query = "if . == 0 then error(\"boom\") else . end";
+    let middle = run_aq(&["-c", query], Some("1\n0\n2\n"));
+    assert_eq!(middle.status.code(), Some(0), "{middle:?}");
+    assert_eq!(String::from_utf8_lossy(&middle.stdout), "1\n2\n");
+    assert_eq!(String::from_utf8_lossy(&middle.stderr), "boom\n");
+
+    let last = run_aq(&["-c", query], Some("1\n2\n0\n"));
+    assert_eq!(last.status.code(), Some(5), "{last:?}");
+    assert_eq!(String::from_utf8_lossy(&last.stdout), "1\n2\n");
+}
+
+#[test]
+fn negative_zero_keeps_its_sign_like_jq() {
+    let computed = run_aq(
+        &[
+            "-n",
+            "-c",
+            "0 * -1, (0 | -.), (\"-0\" | tonumber), ([0, 0 * -1] | unique), ([0 * -1] | tojson)",
+        ],
+        None,
+    );
+    assert!(computed.status.success(), "{computed:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&computed.stdout),
+        "-0\n0\n-0\n[0]\n\"[-0]\"\n"
+    );
+
+    let input = run_aq(&["-c", "."], Some("[-0, -0.0, -0e0, 0, -0.5]"));
+    assert!(input.status.success(), "{input:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&input.stdout),
+        "[-0,-0.0,-0,0,-0.5]\n"
+    );
+}
+
+#[test]
+fn expression_may_start_with_a_hyphen_but_unknown_flags_still_fail() {
+    let output = run_aq(&["-n", "-1 * 2"], None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "-2\n");
+
+    let unknown = run_aq(&["--no-such-flag"], Some("1"));
+    assert_eq!(unknown.status.code(), Some(2), "{unknown:?}");
+}
+
+#[test]
+fn tail_recursion_runs_without_a_depth_limit() {
+    let output = run_aq(
+        &[
+            "-n",
+            "-c",
+            "def f($n): if $n == 0 then . else f($n - 1) end; \
+             def g: if . == 0 then \"done\" else (. - 1 | g) end; \
+             [7 | f(300000)], (300000 | g)",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "[7]\n\"done\"\n");
+}
+
+#[test]
+fn calls_outside_tail_position_keep_their_output_order() {
+    let output = run_aq(
+        &[
+            "-n",
+            "-c",
+            "def g: if . > 3 then . else (. + 1 | g), . end; \
+             def h: (1, 2) as $x | if $x == 2 then \"end\" else $x end; \
+             [0 | g], [h], [limit(3; def r: ., (. + 1 | r); 0 | r)]",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[4,3,2,1,0]\n[1,\"end\"]\n[0,1,2]\n"
+    );
+}
+
+#[test]
+fn from_file_reads_the_query_and_keeps_format_names_working() {
+    let program = temp_file("from-file.jq", ".a + 1\n");
+    let input = temp_file("from-file.json", "{\"a\":1}");
+    let program = program.to_str().expect("path should be utf8");
+    let input = input.to_str().expect("path should be utf8");
+    let output = run_aq(&["-f", program, input], None);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2\n");
+
+    let legacy = run_aq(&["-f", "yaml", "-o", "json", "-c", "."], Some("a: 1\n"));
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert_eq!(String::from_utf8_lossy(&legacy.stdout), "{\"a\":1}\n");
+    assert!(String::from_utf8_lossy(&legacy.stderr).contains("use `-p yaml`"));
+}
+
+#[test]
+fn stream_emits_jq_path_events() {
+    let output = run_aq(&["-c", "--stream", "."], Some("{\"a\":[1,{\"b\":2}]}"));
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[[\"a\",0],1]\n[[\"a\",1,\"b\"],2]\n[[\"a\",1,\"b\"]]\n[[\"a\",1]]\n[[\"a\"]]\n"
+    );
+}
+
+#[test]
+fn seq_and_ascii_output_match_jq() {
+    let seq = run_aq(&["--seq", "-c", "."], Some("\u{1e}{\"a\":1}\n\u{1e}[2]\n"));
+    assert!(seq.status.success(), "{seq:?}");
+    assert_eq!(seq.stdout, b"\x1e{\"a\":1}\n\x1e[2]\n");
+
+    let ascii = run_aq(&["-n", "-a", "-c", "[\"é😀\"], \"é\""], None);
+    assert!(ascii.status.success(), "{ascii:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&ascii.stdout),
+        "[\"\\u00e9\\ud83d\\ude00\"]\n\"\\u00e9\"\n"
+    );
+}
+
+#[test]
+fn halt_and_halt_error_end_the_run_like_jq() {
+    let halt = run_aq(&["-c", "if . == 2 then halt else . end"], Some("1 2 3"));
+    assert_eq!(halt.status.code(), Some(0), "{halt:?}");
+    assert_eq!(String::from_utf8_lossy(&halt.stdout), "1\n");
+
+    let error = run_aq(
+        &["-n", "\"bye\\n\" | try halt_error catch \"caught\""],
+        None,
+    );
+    assert_eq!(error.status.code(), Some(5), "{error:?}");
+    assert_eq!(String::from_utf8_lossy(&error.stderr), "bye\n");
+
+    let coded = run_aq(&["-n", "{\"a\":1} | halt_error(3)"], None);
+    assert_eq!(coded.status.code(), Some(3), "{coded:?}");
+    assert_eq!(String::from_utf8_lossy(&coded.stderr), "{\"a\":1}\n");
+}
+
+#[test]
+fn supports_jq_math_and_format_builtins() {
+    let output = run_aq(
+        &[
+            "-n",
+            "-c",
+            "[5 | gamma, tgamma], [0.5 | erf], [remainder(5; 3), fma(2; 3; 4)], \
+             ([1, infinite, nan] | [.[] | finites] | length), ([1, \"a\"] | format(\"csv\"))",
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[3.1780538303479458,24]\n[0.5204998778130465]\n[-1,10]\n2\n\"1,\\\"a\\\"\"\n"
+    );
+}
+
+#[test]
+fn regex_supports_lookaround_backreferences_and_oniguruma_anchors() {
+    let output = run_aq(
+        &[
+            "-c",
+            "[test(\"foo(?=bar)\"), test(\"(o)\\\\1\"), test(\"bar$\"), (match(\"ba|bar\"; \"l\").string), (match(\"ba|bar\").string)]",
+        ],
+        Some("\"foobar\\n\""),
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "[true,true,true,\"bar\",\"ba\"]\n"
     );
 }

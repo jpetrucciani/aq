@@ -1256,6 +1256,54 @@
       "input": "null",
       "null_input": false,
       "expected": "{\"a\":0,\"b\":0}\n"
+    },
+    {
+      "program": "map(tojson)",
+      "input": "[\"a\\u007fb\"]",
+      "null_input": false,
+      "expected": "[\"\\\"a\\\\u007fb\\\"\"]\n"
+    },
+    {
+      "program": "[.c //= empty, .c //= (5,6)]",
+      "input": "{\"c\":null}",
+      "null_input": false,
+      "expected": "[{\"c\":5},{\"c\":6}]\n"
+    },
+    {
+      "program": "[(.a,.b) += (10,20)]",
+      "input": "{\"a\":1,\"b\":2}",
+      "null_input": false,
+      "expected": "[{\"a\":11,\"b\":12},{\"a\":21,\"b\":22}]\n"
+    },
+    {
+      "program": "[(\"2015-03-05T23:51:47Z\", \"2015-W10-4T23:51:47Z\", \"2015064T235147Z\", \"2015-03-06T08:51:47+09:00\", \"2015-03-05T23:51:47.25Z\") | fromdateiso8601]",
+      "input": "null",
+      "null_input": true,
+      "expected": "[1425599507,1425599507,1425599507,1425599507,1425599507.25]\n"
+    },
+    {
+      "program": "[(\"2015-02-30T00:00:00Z\", \"2015-03-05T235147Z\") | try fromdateiso8601 catch \"ERR\"]",
+      "input": "null",
+      "null_input": true,
+      "expected": "[\"ERR\",\"ERR\"]\n"
+    },
+    {
+      "program": "try getpath([range(10001) | 0]) catch .",
+      "input": "null",
+      "null_input": true,
+      "expected": "\"Path too deep\"\n"
+    },
+    {
+      "program": "try ((reduce range(10001) as $_ ([]; [.])) as $x | [$x, $x] | sort) catch .",
+      "input": "null",
+      "null_input": true,
+      "expected": "\"Comparison too deep\"\n"
+    },
+    {
+      "program": "_strindices(\", \")",
+      "input": "\"a,b, cd, efg\"",
+      "null_input": false,
+      "expected": "[3,7]\n"
     }
   ]
 }

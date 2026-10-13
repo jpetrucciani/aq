@@ -1,13 +1,16 @@
 #[cfg(feature = "starlark")]
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::io::{BufRead, BufReader, IsTerminal};
 use std::path::{Path, PathBuf};
 #[cfg(feature = "starlark")]
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{CommandFactory, Parser, ValueEnum};
 use clap_complete::{generate, Shell};
 use indexmap::IndexMap;
@@ -21,17 +24,16 @@ use reedline::{
 
 use crate::color::colorize;
 use crate::error::AqError;
-#[cfg(feature = "starlark")]
-use crate::format::read_stdin_with_tabular_coercion;
 use crate::format::{
-    default_output_format, detect_format_for_input, detect_format_from_path,
-    read_path_with_tabular_coercion, render, DetectConflictPolicy, Format, InputDocument,
-    JsonIndent, OutputTerminator, RenderOptions, TabularCoercion,
+    append_json_line, default_output_format, detect_format_for_input, detect_format_from_path,
+    read_path_with_tabular_coercion, render, DetectConflictPolicy, DocumentReader, Format,
+    InputDocument, JsonIndent, OutputTerminator, RenderOptions, TabularCoercion,
 };
-use crate::inplace::write_atomically;
+use crate::inplace::StagedWrite;
 use crate::query::{
-    evaluate_with_bindings_and_context, evaluate_with_bindings_and_context_preserving_partial,
-    parse_with_options, validate_streaming_query, EvaluationContext, ParseOptions,
+    evaluate_with_bindings_and_context, evaluate_with_bindings_and_context_streaming,
+    parse_with_options, query_is_per_input, stream_events, validate_streaming_query,
+    EvaluationContext, ParseOptions, SourcedInput, StreamFailure,
 };
 #[cfg(feature = "starlark")]
 use crate::starlark::{
@@ -40,7 +42,7 @@ use crate::starlark::{
     starlark_top_level_builtin_signature, StarlarkCapabilities, StarlarkContext,
     StarlarkReplSession, StarlarkReplValue,
 };
-use crate::value::{parse_json_str, Value};
+use crate::value::{parse_json_str, ObjectMap, Value};
 
 const LONG_ABOUT: &str = "\
 Read JSON, JSONL, TOML, YAML, CSV, or TSV, evaluate a jq-style query or
@@ -54,8 +56,11 @@ const LONG_HELP_FOOTER: &str = "\
 Examples:
   aq '.name' config.yaml
   aq '.name' -
+  aq -o yaml . config.json
+  cat app.conf | aq -p yaml -o json .
+  aq -f filter.jq data.json
   aq --slurp 'map(.id)' *.json
-  aq --stream 'select(.status >= 500)' logs.jsonl
+  aq --line-stream 'select(.status >= 500)' logs.jsonl
   aq -n --starlark '1 + 2'
   aq --starlark 'aq.slug(data[\"name\"])' user.json
   aq -n -P
@@ -64,13 +69,13 @@ Environment:
   AQ_FLAGS                  Shell-like default flags prepended before argv
   AQ_DETECT_CONFLICTS       warn-fallback, extension, or sniff
   NO_COLOR                  Disable automatic syntax coloring on TTY output";
-const CLI_WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
+const CLI_WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
     name = "aq",
     version,
-    about = "Universal data query tool",
+    about = "jq-compatible query tool for JSON, JSONL, YAML, TOML, CSV, and TSV",
     long_about = LONG_ABOUT,
     args_override_self = true,
     after_help = ENV_HELP,
@@ -78,19 +83,29 @@ const CLI_WORKER_STACK_SIZE: usize = 64 * 1024 * 1024;
 )]
 pub struct Cli {
     #[arg(
-        short = 'f',
+        short = 'p',
         long,
-        value_enum,
+        value_name = "FMT",
+        value_parser = input_format_parser(),
         help_heading = "Input",
-        help = "Force the input reader instead of using extension and content detection"
+        help = "Read input as FMT instead of detecting it from the file extension and content"
     )]
     input_format: Option<Format>,
     #[arg(
+        short = 'f',
+        long,
+        value_name = "FILE",
+        help_heading = "Input",
+        help = "Read the query from FILE, as jq does; EXPRESSION is then the first input file"
+    )]
+    from_file: Option<PathBuf>,
+    #[arg(
         short = 'o',
         long,
+        value_name = "FMT",
         value_enum,
         help_heading = "Output",
-        help = "Render results as this format"
+        help = "Write results as FMT; defaults to the input format when all inputs share one, else JSON"
     )]
     output_format: Option<Format>,
     #[arg(
@@ -157,9 +172,10 @@ pub struct Cli {
     #[arg(
         long,
         value_enum,
+        value_name = "MODE",
         default_value_t = TabularCoercion::Strings,
         help_heading = "Input",
-        help = "Coerce CSV and TSV input fields on read"
+        help = "Keep CSV and TSV fields as strings, or infer numbers, booleans, and nulls"
     )]
     tabular_coercion: TabularCoercion,
     #[arg(
@@ -178,6 +194,7 @@ pub struct Cli {
     tab: bool,
     #[arg(
         long,
+        value_name = "N",
         value_parser = clap::value_parser!(i8).range(-1..=7),
         overrides_with = "tab",
         help_heading = "Output",
@@ -193,9 +210,10 @@ pub struct Cli {
     in_place: bool,
     #[arg(
         long,
+        value_name = "SHELL",
         value_enum,
         help_heading = "Advanced",
-        help = "Print shell completion scripts and exit"
+        help = "Print a shell completion script and exit"
     )]
     generate_completions: Option<CompletionShell>,
     #[arg(
@@ -257,6 +275,7 @@ pub struct Cli {
     slurpfile: Vec<String>,
     #[arg(
         long,
+        short = 'L',
         value_name = "DIR",
         action = clap::ArgAction::Append,
         help_heading = "Advanced",
@@ -264,7 +283,6 @@ pub struct Cli {
     )]
     library_path: Vec<PathBuf>,
     #[arg(
-        short = 'L',
         long,
         help_heading = "Starlark",
         help = "Evaluate EXPRESSION as Starlark with top-level data bound to the input value"
@@ -273,6 +291,7 @@ pub struct Cli {
     #[arg(
         short = 'F',
         long,
+        value_name = "FILE",
         help_heading = "Starlark",
         help = "Run a Starlark file by calling main(data)"
     )]
@@ -311,15 +330,43 @@ pub struct Cli {
     #[arg(
         long,
         help_heading = "Input",
-        help = "Line-oriented streaming mode for JSONL input or --raw-input"
+        help = "Parse input as a stream of [path, leaf] events, as jq does (see tostream)"
     )]
     stream: bool,
+    #[arg(
+        long,
+        help_heading = "Input",
+        help = "Evaluate each JSONL line (or --raw-input line) as it arrives, for unbounded input"
+    )]
+    line_stream: bool,
     #[arg(
         long,
         help_heading = "Advanced",
         help = "Print the parsed query AST and exit"
     )]
     explain: bool,
+    #[arg(
+        short = 'a',
+        long,
+        help_heading = "Output",
+        help = "Escape every non-ASCII character in JSON output, as jq does"
+    )]
+    ascii_output: bool,
+    #[arg(
+        long,
+        help_heading = "Output",
+        help = "Write an ASCII RS (0x1e) before each JSON result (RFC 7464 text sequences)"
+    )]
+    seq: bool,
+    #[arg(long, help_heading = "Output", help = "Flush output after each result")]
+    unbuffered: bool,
+    #[arg(
+        short = 'b',
+        long,
+        hide = true,
+        help = "Accepted for jq compatibility; output is never newline-translated"
+    )]
+    binary: bool,
     #[arg(
         short = 'e',
         long,
@@ -329,15 +376,28 @@ pub struct Cli {
     exit_status: bool,
     #[arg(
         long,
+        value_name = "POLICY",
         value_enum,
         help_heading = "Advanced",
         help = "Choose how extension-vs-content format conflicts are resolved"
     )]
     detect_conflicts: Option<DetectConflictPolicy>,
     /// jq-style query to run, defaults to `.` when omitted.
+    #[arg(allow_hyphen_values = true)]
     expression: Option<String>,
     /// Input files. Reads stdin when omitted. Use `-` to read stdin explicitly.
     files: Vec<PathBuf>,
+}
+
+/// Accepts every format except output-only `table`.
+fn input_format_parser() -> impl TypedValueParser<Value = Format> {
+    PossibleValuesParser::new(
+        Format::value_variants()
+            .iter()
+            .filter(|format| **format != Format::Table)
+            .filter_map(ValueEnum::to_possible_value),
+    )
+    .try_map(|raw| Format::from_str(&raw, true))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -345,6 +405,7 @@ enum CompletionShell {
     Bash,
     Elvish,
     Fish,
+    #[value(name = "powershell")]
     PowerShell,
     Zsh,
 }
@@ -407,6 +468,7 @@ impl Cli {
             terminator: self.raw_output_mode(),
             sort_keys: self.sort_keys,
             json_indent: self.json_indent(),
+            ascii_output: self.ascii_output,
         }
     }
 
@@ -468,6 +530,13 @@ pub fn run_cli() -> i32 {
     };
     match result {
         Ok(code) => code,
+        Err(error) if error.is_stdout_broken_pipe() => 0,
+        Err(AqError::Halt { code, message }) => {
+            let mut stderr = std::io::stderr();
+            let _ = stderr.write_all(message.as_bytes());
+            let _ = stderr.flush();
+            code
+        }
         Err(error) => {
             eprintln!("{error}");
             error.exit_code()
@@ -491,7 +560,24 @@ fn parse_cli() -> Result<Cli, CliParseError> {
     );
     merged.extend(env_args.into_iter().map(OsString::from));
     merged.extend(argv.into_iter().skip(1));
-    Cli::try_parse_from(merged).map_err(CliParseError::Clap)
+    let ended_options = merged.iter().any(|arg| arg == "--");
+    let cli = Cli::try_parse_from(merged).map_err(CliParseError::Clap)?;
+    // The expression may start with `-`, as in jq's `-1 * 0`, but something
+    // shaped like a flag is an unknown flag, not a program.
+    if let Some(expression) = cli.expression.as_deref() {
+        let mut chars = expression.chars();
+        let looks_like_flag = chars.next() == Some('-')
+            && chars
+                .next()
+                .is_some_and(|next| next == '-' || next.is_ascii_alphabetic());
+        if looks_like_flag && !ended_options {
+            return Err(CliParseError::Clap(Cli::command().error(
+                clap::error::ErrorKind::UnknownArgument,
+                format!("unexpected argument '{expression}' found"),
+            )));
+        }
+    }
+    Ok(cli)
 }
 
 fn parse_aq_flags_env() -> Result<Vec<String>, String> {
@@ -598,14 +684,12 @@ fn unescape_shell_char(ch: char) -> char {
 }
 
 pub fn run(cli: Cli) -> Result<i32, AqError> {
+    let cli = resolve_from_file(cli)?;
     if let Some(shell) = cli.generate_completions {
         let mut command = Cli::command();
-        generate(
-            shell.into_shell(),
-            &mut command,
-            "aq",
-            &mut std::io::stdout(),
-        );
+        let mut script = Vec::new();
+        generate(shell.into_shell(), &mut command, "aq", &mut script);
+        write_stdout(&script)?;
         return Ok(0);
     }
 
@@ -633,14 +717,19 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
             "--library-path is not supported with --starlark",
         ));
     }
-    if cli.exit_status && (cli.stream || cli.in_place) {
+    if cli.exit_status && (cli.line_stream || cli.in_place) {
         return Err(AqError::message(
-            "-e/--exit-status is not supported with --stream or --in-place",
+            "-e/--exit-status is not supported with --line-stream or --in-place",
         ));
     }
 
     let input_files = cli.input_files();
-    if cli.null_input && !input_files.is_empty() {
+    // Like jq, `-n` with files leaves them readable through `input`/`inputs`;
+    // the other modes have no way to reach them.
+    if cli.null_input
+        && !input_files.is_empty()
+        && (starlark_mode || cli.line_stream || cli.in_place)
+    {
         return Err(AqError::NullInputWithFiles);
     }
 
@@ -674,10 +763,10 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
         ParseOptions::with_module_search_paths(current_dir, cli.library_path.clone());
     let query = parse_with_options(&expression, &parse_options)?;
     if cli.explain {
-        println!("{query:#?}");
+        write_stdout(format!("{query:#?}\n").as_bytes())?;
         return Ok(0);
     }
-    if cli.stream {
+    if cli.line_stream {
         validate_stream_output_format(&cli)?;
         validate_streaming_query(&query)?;
         return run_streaming(&cli, &query, &query_bindings, detect_conflicts);
@@ -692,37 +781,34 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
         );
     }
 
-    let documents = load_query_documents(&cli, &input_files, detect_conflicts)?;
-    let input_formats: Vec<Format> = documents.iter().map(|document| document.format).collect();
+    let reads_inputs = validate_streaming_query(&query).is_err();
+    let readers = open_query_inputs(&cli, &input_files, detect_conflicts, reads_inputs)?;
+    let input_formats: Vec<Format> = readers.iter().filter_map(DocumentReader::format).collect();
     let output_format = cli
         .output_format
         .unwrap_or_else(|| default_output_format(&input_formats));
-    let results = match evaluate_documents_preserving_partial(
-        &query,
-        &query_bindings,
-        documents,
-        cli.slurp,
-        cli.null_input,
-    ) {
-        Ok(results) => results,
-        Err(partial) => {
-            if !partial.values.is_empty() {
-                let rendered = render(&partial.values, output_format, cli.render_options())?;
-                let rendered = maybe_colorize_stdout(&cli, output_format, rendered);
-                std::io::stdout()
-                    .write_all(rendered.as_bytes())
-                    .map_err(|error| AqError::io(None, error))?;
-            }
-            return Err(partial.error);
-        }
+    let mut output = ResultWriter::new(&cli, output_format);
+    let evaluated = match parallel_workers(&cli, &query, &readers, output_format) {
+        Some(workers) => evaluate_inputs_parallel(
+            &ParallelQuery {
+                expression: &expression,
+                parse_options: &parse_options,
+                bindings: &query_bindings,
+                cli: &cli,
+                format: output_format,
+            },
+            readers,
+            workers,
+            &mut output,
+        ),
+        None => evaluate_inputs(&query, &query_bindings, readers, &cli, &mut output),
     };
-
-    let rendered = render(&results, output_format, cli.render_options())?;
-    let rendered = maybe_colorize_stdout(&cli, output_format, rendered);
-    std::io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|error| AqError::io(None, error))?;
-    Ok(exit_status_for_results(&cli, &results))
+    let code = output.exit_status();
+    let succeeded = evaluated.is_ok() && output.last_input_failed != Some(true);
+    let finished = output.finish(succeeded);
+    evaluated?;
+    finished?;
+    Ok(code)
 }
 
 #[cfg(feature = "starlark")]
@@ -851,7 +937,7 @@ fn starlark_repl_special_name_description(name: &str) -> Option<String> {
 fn starlark_repl_top_level_builtin_doc_value(name: &str) -> Option<StarlarkReplValue> {
     let signature = starlark_top_level_builtin_signature(name)?;
     let description = starlark_top_level_builtin_description(name)?;
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert("name".to_string(), Value::String(name.to_string()));
     fields.insert("kind".to_string(), Value::String("builtin".to_string()));
     fields.insert(
@@ -862,7 +948,7 @@ fn starlark_repl_top_level_builtin_doc_value(name: &str) -> Option<StarlarkReplV
         "description".to_string(),
         Value::String(description.to_string()),
     );
-    Some(StarlarkReplValue::Aq(Value::Object(fields)))
+    Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
 #[cfg(feature = "starlark")]
@@ -879,7 +965,7 @@ fn starlark_repl_command_doc_value(name: &str) -> Option<StarlarkReplValue> {
         .iter()
         .find(|(command, _, _)| *command == name)
         .map(|(command, signature, description)| {
-            let mut fields = IndexMap::new();
+            let mut fields = IndexMap::default();
             fields.insert("name".to_string(), Value::String((*command).to_string()));
             fields.insert("kind".to_string(), Value::String("command".to_string()));
             fields.insert(
@@ -890,14 +976,14 @@ fn starlark_repl_command_doc_value(name: &str) -> Option<StarlarkReplValue> {
                 "description".to_string(),
                 Value::String((*description).to_string()),
             );
-            StarlarkReplValue::Aq(Value::Object(fields))
+            StarlarkReplValue::Aq(Value::object(fields))
         })
 }
 
 #[cfg(feature = "starlark")]
 fn starlark_repl_capabilities_value(session: &StarlarkReplSession) -> StarlarkReplValue {
     let capabilities = session.capabilities();
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert(
         "filesystem".to_string(),
         Value::Bool(capabilities.filesystem),
@@ -907,7 +993,7 @@ fn starlark_repl_capabilities_value(session: &StarlarkReplSession) -> StarlarkRe
         Value::Bool(capabilities.environment),
     );
     fields.insert("time".to_string(), Value::Bool(capabilities.time));
-    StarlarkReplValue::Aq(Value::Object(fields))
+    StarlarkReplValue::Aq(Value::object(fields))
 }
 
 #[cfg(feature = "starlark")]
@@ -932,7 +1018,7 @@ fn starlark_repl_helper_doc_value(name: &str) -> Option<StarlarkReplValue> {
     let helper_name = name.strip_prefix("aq.").unwrap_or(name);
     let signature = crate::starlark::aq_helper_signature(helper_name)?;
     let description = crate::starlark::aq_helper_description(helper_name)?;
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert(
         "name".to_string(),
         Value::String(format!("aq.{helper_name}")),
@@ -952,7 +1038,7 @@ fn starlark_repl_helper_doc_value(name: &str) -> Option<StarlarkReplValue> {
             Value::String(requirement.to_string()),
         );
     }
-    Some(StarlarkReplValue::Aq(Value::Object(fields)))
+    Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
 #[cfg(feature = "starlark")]
@@ -963,11 +1049,11 @@ fn starlark_repl_special_name_doc_value(name: &str) -> Option<StarlarkReplValue>
         "None" | "True" | "False" => "literal",
         _ => "binding",
     };
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert("name".to_string(), Value::String(name.to_string()));
     fields.insert("kind".to_string(), Value::String(kind.to_string()));
     fields.insert("description".to_string(), Value::String(description));
-    Some(StarlarkReplValue::Aq(Value::Object(fields)))
+    Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
 #[cfg(feature = "starlark")]
@@ -976,7 +1062,7 @@ fn starlark_repl_session_name_doc_value(
     name: &str,
 ) -> Option<StarlarkReplValue> {
     let type_name = session.name_type(name)?;
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert("name".to_string(), Value::String(name.to_string()));
     fields.insert("kind".to_string(), Value::String("session".to_string()));
     fields.insert("type".to_string(), Value::String(type_name));
@@ -984,7 +1070,7 @@ fn starlark_repl_session_name_doc_value(
         "description".to_string(),
         Value::String("session binding or function".to_string()),
     );
-    Some(StarlarkReplValue::Aq(Value::Object(fields)))
+    Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
 #[cfg(feature = "starlark")]
@@ -1036,17 +1122,17 @@ fn starlark_repl_constants_value() -> StarlarkReplValue {
     let values = STARLARK_REPL_CONSTANTS
         .iter()
         .map(|(name, kind, description)| {
-            let mut fields = IndexMap::new();
+            let mut fields = IndexMap::default();
             fields.insert("name".to_string(), Value::String((*name).to_string()));
             fields.insert("kind".to_string(), Value::String((*kind).to_string()));
             fields.insert(
                 "description".to_string(),
                 Value::String((*description).to_string()),
             );
-            Value::Object(fields)
+            Value::object(fields)
         })
         .collect::<Vec<_>>();
-    StarlarkReplValue::Aq(Value::Array(values))
+    StarlarkReplValue::Aq(Value::array(values))
 }
 
 #[cfg(feature = "starlark")]
@@ -1122,7 +1208,10 @@ impl AqStarlarkReplCompleter {
         line: &str,
         pos: usize,
     ) -> (usize, Vec<AqStarlarkReplCompletion>) {
-        let state = self.state.lock().expect("repl completion state poisoned");
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.complete_candidates(line, pos)
     }
 }
@@ -1384,14 +1473,15 @@ fn validate_stream_output_format(cli: &Cli) -> Result<(), AqError> {
     match format {
         Format::Json | Format::Jsonl | Format::Csv | Format::Tsv => Ok(()),
         Format::Toml | Format::Yaml => Err(AqError::message(format!(
-            "--stream does not support {format} output in this slice because it does not provide unambiguous per-result framing; rerun without --stream or choose json, jsonl, csv, or tsv"
+            "--line-stream does not support {format} output in this slice because it does not provide unambiguous per-result framing; rerun without --line-stream or choose json, jsonl, csv, or tsv"
         ))),
         Format::Table => Err(AqError::message(
-            "--stream does not support table output in this slice because it needs the full result set to size columns; rerun without --stream or choose json, jsonl, csv, or tsv",
+            "--line-stream does not support table output in this slice because it needs the full result set to size columns; rerun without --line-stream or choose json, jsonl, csv, or tsv",
         )),
     }
 }
 
+#[cfg(feature = "starlark")]
 fn exit_status_for_results(cli: &Cli, results: &[Value]) -> i32 {
     if !cli.exit_status {
         return 0;
@@ -1412,9 +1502,9 @@ fn run_starlark(
     if cli.in_place {
         return run_starlark_in_place(cli, input_files, detect_conflicts);
     }
-    if cli.stream {
+    if cli.line_stream {
         return Err(AqError::message(
-            "--stream is not supported with --starlark in this slice",
+            "--line-stream is not supported with --starlark in this slice",
         ));
     }
     if cli.explain {
@@ -1441,7 +1531,7 @@ fn run_starlark(
             starlark_format_name(&input_formats),
             base_dir.clone(),
         );
-        let array = Value::Array(
+        let array = Value::array(
             documents
                 .into_iter()
                 .map(|document| document.value)
@@ -1467,9 +1557,7 @@ fn run_starlark(
         .unwrap_or_else(|| default_output_format(&input_formats));
     let rendered = render(&results, output_format, cli.render_options())?;
     let rendered = maybe_colorize_stdout(cli, output_format, rendered);
-    std::io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|error| AqError::io(None, error))?;
+    write_stdout(rendered.as_bytes())?;
     Ok(exit_status_for_results(cli, &results))
 }
 
@@ -1484,9 +1572,9 @@ fn run_starlark_repl(
             "--in-place is not supported with --starlark-repl",
         ));
     }
-    if cli.stream {
+    if cli.line_stream {
         return Err(AqError::message(
-            "--stream is not supported with --starlark-repl",
+            "--line-stream is not supported with --starlark-repl",
         ));
     }
     if cli.explain {
@@ -1589,7 +1677,7 @@ fn load_starlark_repl_input(
     if input_files.is_empty() && stdin_is_terminal {
         return Ok(StarlarkReplInput {
             initial_data: if cli.slurp {
-                Value::Array(Vec::new())
+                Value::array(Vec::new())
             } else {
                 Value::Null
             },
@@ -1598,38 +1686,9 @@ fn load_starlark_repl_input(
         });
     }
 
-    let (documents, stdin_consumed) = if input_files.is_empty() {
-        (
-            read_stdin_with_tabular_coercion(
-                cli.input_format,
-                cli.raw_input,
-                detect_conflicts,
-                cli.tabular_coercion,
-            )?,
-            true,
-        )
-    } else {
-        load_input_documents_from_paths(
-            input_files,
-            || {
-                read_stdin_with_tabular_coercion(
-                    cli.input_format,
-                    cli.raw_input,
-                    detect_conflicts,
-                    cli.tabular_coercion,
-                )
-            },
-            |file| {
-                read_path_with_tabular_coercion(
-                    file,
-                    cli.input_format,
-                    cli.raw_input,
-                    detect_conflicts,
-                    cli.tabular_coercion,
-                )
-            },
-        )?
-    };
+    let documents = load_documents(cli, input_files, detect_conflicts)?;
+    let stdin_consumed =
+        input_files.is_empty() || input_files.iter().any(|file| is_stdin_sentinel(file));
 
     let input_formats = documents.iter().map(|document| document.format).collect();
     let initial_data = collapse_repl_documents(documents, cli.slurp);
@@ -1643,7 +1702,7 @@ fn load_starlark_repl_input(
 #[cfg(feature = "starlark")]
 fn collapse_repl_documents(documents: Vec<InputDocument>, slurp: bool) -> Value {
     if slurp {
-        return Value::Array(
+        return Value::array(
             documents
                 .into_iter()
                 .map(|document| document.value)
@@ -1658,7 +1717,7 @@ fn collapse_repl_documents(documents: Vec<InputDocument>, slurp: bool) -> Value 
         (Some(first), Some(second)) => {
             let mut out = vec![first, second];
             out.extend(values);
-            Value::Array(out)
+            Value::array(out)
         }
     }
 }
@@ -1673,7 +1732,7 @@ fn run_starlark_repl_editor_loop(
     let completion_state = Arc::new(Mutex::new(AqStarlarkReplCompletionState::default()));
     completion_state
         .lock()
-        .expect("repl completion state poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .refresh_from_session(session);
 
     let mut editor = Reedline::create()
@@ -1699,7 +1758,7 @@ fn run_starlark_repl_editor_loop(
     loop {
         completion_state
             .lock()
-            .expect("repl completion state poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .refresh_from_session(session);
         match editor
             .read_line(&prompt)
@@ -1930,7 +1989,7 @@ fn handle_starlark_repl_command<W: Write>(
             write_starlark_repl_result(
                 cli,
                 *output_format,
-                StarlarkReplValue::Aq(Value::Array(names)),
+                StarlarkReplValue::Aq(Value::array(names)),
             )?;
             Ok(false)
         }
@@ -1944,7 +2003,7 @@ fn handle_starlark_repl_command<W: Write>(
             write_starlark_repl_result(
                 cli,
                 *output_format,
-                StarlarkReplValue::Aq(Value::Array(names)),
+                StarlarkReplValue::Aq(Value::array(names)),
             )?;
             Ok(false)
         }
@@ -1994,6 +2053,7 @@ fn handle_starlark_repl_command<W: Write>(
     }
 }
 
+#[cfg(feature = "starlark")]
 fn split_repl_command(line: &str) -> (&str, Option<&str>) {
     let trimmed = line.trim();
     let mut parts = trimmed.splitn(2, char::is_whitespace);
@@ -2120,6 +2180,7 @@ fn repl_history_path() -> Option<PathBuf> {
         .map(|path| path.join(".aq/starlark-history.txt"))
 }
 
+#[cfg(feature = "starlark")]
 fn parse_repl_output_format(raw: &str) -> Result<Format, AqError> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "json" => Ok(Format::Json),
@@ -2148,9 +2209,7 @@ fn write_starlark_repl_result(
         }
         StarlarkReplValue::Starlark(text) => append_output_terminator(text, cli.raw_output_mode()),
     };
-    std::io::stdout()
-        .write_all(rendered.as_bytes())
-        .map_err(|error| AqError::io(None, error))
+    write_stdout(rendered.as_bytes())
 }
 
 #[cfg(feature = "starlark")]
@@ -2273,8 +2332,8 @@ fn evaluate_starlark_program(
 fn build_query_bindings(
     cli: &Cli,
     detect_conflicts: DetectConflictPolicy,
-) -> Result<IndexMap<String, Value>, AqError> {
-    let mut bindings = IndexMap::new();
+) -> Result<ObjectMap, AqError> {
+    let mut bindings = IndexMap::default();
 
     for pair in cli.arg.as_chunks::<2>().0 {
         let name = parse_query_binding_name(&pair[0])?;
@@ -2311,7 +2370,7 @@ fn build_query_bindings(
         )?;
         bindings.insert(
             name,
-            Value::Array(
+            Value::array(
                 documents
                     .into_iter()
                     .map(|document| document.value)
@@ -2342,10 +2401,10 @@ fn build_query_bindings(
     };
 
     let named_bindings = bindings.clone();
-    let mut args = IndexMap::new();
-    args.insert("named".to_string(), Value::Object(named_bindings));
-    args.insert("positional".to_string(), Value::Array(positional));
-    bindings.insert("ARGS".to_string(), Value::Object(args));
+    let mut args = IndexMap::default();
+    args.insert("named".to_string(), Value::object(named_bindings));
+    args.insert("positional".to_string(), Value::array(positional));
+    bindings.insert("ARGS".to_string(), Value::object(args));
 
     Ok(bindings)
 }
@@ -2392,9 +2451,9 @@ fn validate_in_place_mode(cli: &Cli, input_files: &[PathBuf]) -> Result<(), AqEr
             "--in-place cannot be combined with --null-input",
         ));
     }
-    if cli.stream {
+    if cli.line_stream {
         return Err(AqError::message(
-            "--in-place cannot be combined with --stream",
+            "--in-place cannot be combined with --line-stream",
         ));
     }
     if cli.explain {
@@ -2418,10 +2477,11 @@ fn validate_in_place_mode(cli: &Cli, input_files: &[PathBuf]) -> Result<(), AqEr
 fn run_query_in_place(
     cli: &Cli,
     query: &crate::query::Query,
-    bindings: &IndexMap<String, Value>,
+    bindings: &ObjectMap,
     input_files: &[PathBuf],
     detect_conflicts: DetectConflictPolicy,
 ) -> Result<i32, AqError> {
+    let mut staged = Vec::with_capacity(input_files.len());
     for file in input_files {
         let documents = read_path_with_tabular_coercion(
             file,
@@ -2432,9 +2492,9 @@ fn run_query_in_place(
         )?;
         let input_formats: Vec<Format> = documents.iter().map(|document| document.format).collect();
         let results = evaluate_documents(query, bindings, documents, cli.slurp, false)?;
-        rewrite_file(file, cli, &results, &input_formats)?;
+        staged.push(stage_rewrite(file, cli, &results, &input_formats)?);
     }
-    Ok(0)
+    commit_rewrites(staged)
 }
 
 #[cfg(feature = "starlark")]
@@ -2451,6 +2511,7 @@ fn run_starlark_in_place(
     );
     let base_dir = starlark_base_dir(cli)?;
 
+    let mut staged = Vec::with_capacity(input_files.len());
     for file in input_files {
         let documents = read_path_with_tabular_coercion(
             file,
@@ -2462,17 +2523,26 @@ fn run_starlark_in_place(
         let input_formats: Vec<Format> = documents.iter().map(|document| document.format).collect();
         let results =
             evaluate_starlark_documents(cli, documents, capabilities, detect_conflicts, &base_dir)?;
-        rewrite_file(file, cli, &results, &input_formats)?;
+        staged.push(stage_rewrite(file, cli, &results, &input_formats)?);
+    }
+    commit_rewrites(staged)
+}
+
+/// Commits staged in-place rewrites only after every file has evaluated, rendered, and been
+/// written to its temporary file, so an error in any file leaves all of them untouched.
+fn commit_rewrites(staged: Vec<StagedWrite>) -> Result<i32, AqError> {
+    for write in staged {
+        write.commit()?;
     }
     Ok(0)
 }
 
-fn rewrite_file(
+fn stage_rewrite(
     path: &Path,
     cli: &Cli,
     results: &[Value],
     input_formats: &[Format],
-) -> Result<(), AqError> {
+) -> Result<StagedWrite, AqError> {
     let output_format = cli.output_format.unwrap_or_else(|| {
         if input_formats.is_empty() {
             cli.input_format
@@ -2482,12 +2552,12 @@ fn rewrite_file(
             default_output_format(input_formats)
         }
     });
-    validate_in_place_output(results, output_format)?;
+    validate_in_place_output(path, results, output_format)?;
     let rendered = render(results, output_format, cli.render_options())?;
-    write_atomically(path, &rendered)
+    StagedWrite::new(path, rendered.as_bytes())
 }
 
-fn validate_in_place_output(results: &[Value], format: Format) -> Result<(), AqError> {
+fn validate_in_place_output(path: &Path, results: &[Value], format: Format) -> Result<(), AqError> {
     match format {
         Format::Json if results.len() != 1 => Err(AqError::message(
             "--in-place requires exactly one result when writing json",
@@ -2496,6 +2566,10 @@ fn validate_in_place_output(results: &[Value], format: Format) -> Result<(), AqE
             "--in-place requires exactly one result when writing toml",
         )),
         Format::Table => Err(AqError::message("--in-place does not support table output")),
+        _ if results.is_empty() => Err(AqError::message(format!(
+            "--in-place produced no results for {}; the file was left unchanged",
+            path.display()
+        ))),
         Format::Json | Format::Jsonl | Format::Toml | Format::Yaml | Format::Csv | Format::Tsv => {
             Ok(())
         }
@@ -2504,12 +2578,13 @@ fn validate_in_place_output(results: &[Value], format: Format) -> Result<(), AqE
 
 fn evaluate_documents(
     query: &crate::query::Query,
-    bindings: &IndexMap<String, Value>,
+    bindings: &ObjectMap,
     documents: Vec<InputDocument>,
     slurp: bool,
     null_input: bool,
 ) -> Result<Vec<Value>, AqError> {
-    let context = EvaluationContext::from_remaining_inputs(logical_input_stream(documents, slurp));
+    let context =
+        EvaluationContext::with_inputs(logical_input_stream(documents, slurp).into_iter().map(Ok));
     if null_input {
         return Ok(
             evaluate_with_bindings_and_context(query, &Value::Null, bindings, &context)?.into_vec(),
@@ -2517,7 +2592,7 @@ fn evaluate_documents(
     }
 
     let mut out = Vec::new();
-    while let Some(input) = context.pop_next_input() {
+    while let Some(input) = context.pop_next_input()? {
         out.extend(
             evaluate_with_bindings_and_context(query, &input, bindings, &context)?.into_vec(),
         );
@@ -2529,91 +2604,563 @@ fn is_stdin_sentinel(path: &Path) -> bool {
     path.as_os_str() == "-"
 }
 
-fn load_input_documents_from_paths<ReadStdin, ReadPath>(
+/// Keeps a container's storage alive until the process exits. Freeing the
+/// millions of small allocations behind a large document costs more than
+/// evaluating most queries over it, and the OS reclaims it for free.
+fn retain_until_exit(value: &Value) {
+    if matches!(value, Value::Array(_) | Value::Object(_)) {
+        std::mem::forget(value.clone());
+    }
+}
+
+/// Applies `-f FILE`: the query comes from FILE, and the positional slot that
+/// would have held the query is the first input file. `-f` once named the
+/// input format, so `-f json` (with no file called `json`) still does that,
+/// with a warning pointing at `-p`.
+fn resolve_from_file(mut cli: Cli) -> Result<Cli, AqError> {
+    let Some(path) = cli.from_file.take() else {
+        return Ok(cli);
+    };
+    if !path.exists() {
+        let format = path
+            .to_str()
+            .and_then(|name| Format::from_str(name, true).ok())
+            .filter(|format| *format != Format::Table);
+        if let Some(format) = format {
+            eprintln!(
+                "aq: warning: `-f {}` for the input format is deprecated; use `-p {}`",
+                path.display(),
+                path.display()
+            );
+            cli.input_format.get_or_insert(format);
+            return Ok(cli);
+        }
+    }
+    let program =
+        std::fs::read_to_string(&path).map_err(|error| AqError::io(Some(path.clone()), error))?;
+    if let Some(first_file) = cli.expression.take() {
+        cli.files.insert(0, PathBuf::from(first_file));
+    }
+    cli.expression = Some(program);
+    Ok(cli)
+}
+
+/// Inputs whose source text is at least this large are kept until exit; see
+/// `retain_until_exit`. Smaller ones, such as JSONL records, are freed as soon
+/// as they are evaluated.
+const RETAIN_INPUT_BYTES: usize = 1024 * 1024;
+
+/// Evaluates the query against each input as it is read, writing results as
+/// they are produced, the way jq does.
+fn evaluate_inputs(
+    query: &crate::query::Query,
+    bindings: &ObjectMap,
+    readers: Vec<DocumentReader>,
+    cli: &Cli,
+    output: &mut ResultWriter<'_>,
+) -> Result<(), AqError> {
+    let documents = readers.into_iter().flat_map(|reader| {
+        let source = reader.source().map(str::to_string);
+        reader.map(move |document| {
+            document.map(|(value, source_len)| {
+                if source_len >= RETAIN_INPUT_BYTES {
+                    retain_until_exit(&value);
+                }
+                (value, source.clone())
+            })
+        })
+    });
+    // jq's `--stream`: each input becomes its `[path, leaf]` events.
+    let inputs: Box<dyn Iterator<Item = Result<SourcedInput, AqError>>> = if cli.stream {
+        Box::new(documents.flat_map(|document| {
+            match document {
+                Ok((value, source)) => stream_events(&value)
+                    .into_iter()
+                    .map(|event| Ok((event, source.clone())))
+                    .collect::<Vec<_>>(),
+                Err(error) => vec![Err(error)],
+            }
+        }))
+    } else {
+        Box::new(documents)
+    };
+    let context = if cli.slurp {
+        let values = inputs
+            .map(|input| input.map(|(value, _)| value))
+            .collect::<Result<Vec<_>, _>>()?;
+        let slurped: SourcedInput = (Value::array(values), None);
+        retain_until_exit(&slurped.0);
+        EvaluationContext::with_inputs(std::iter::once(Ok(slurped)))
+    } else {
+        EvaluationContext::with_inputs(inputs)
+    };
+    if cli.null_input {
+        return evaluate_input(query, Value::Null, bindings, &context, output);
+    }
+    while let Some(input) = context.pop_next_input()? {
+        evaluate_input(query, input, bindings, &context, output)?;
+    }
+    Ok(())
+}
+
+/// Evaluates one input. As in jq, a runtime error is reported and evaluation
+/// moves on to the next input; only a failure to write output stops the run.
+fn evaluate_input(
+    query: &crate::query::Query,
+    input: Value,
+    bindings: &ObjectMap,
+    context: &EvaluationContext,
+    output: &mut ResultWriter<'_>,
+) -> Result<(), AqError> {
+    let result = evaluate_with_bindings_and_context_streaming(
+        query,
+        input,
+        bindings,
+        context,
+        &mut |value| output.write(value),
+    );
+    match result {
+        Ok(()) => {
+            output.last_input_failed = Some(false);
+            Ok(())
+        }
+        // `halt` and `halt_error` end the whole run, not just this input.
+        Err(StreamFailure::Query(error @ AqError::Halt { .. })) => Err(error),
+        Err(StreamFailure::Query(error)) => output.report_input_error(&error),
+        Err(StreamFailure::Output(error)) => Err(error),
+    }
+}
+
+/// JSONL input at least this large is evaluated on several threads when the
+/// query treats each input on its own.
+const PARALLEL_MIN_BYTES: usize = 4 * 1024 * 1024;
+/// About how much JSONL each worker takes at a time.
+const PARALLEL_CHUNK_BYTES: usize = 512 * 1024;
+
+/// How many threads to evaluate the inputs on, or `None` to evaluate them in
+/// order on this one. Only JSONL streams into JSON output qualify, and only
+/// when no result depends on another input or on stderr ordering.
+fn parallel_workers(
+    cli: &Cli,
+    query: &crate::query::Query,
+    readers: &[DocumentReader],
+    format: Format,
+) -> Option<usize> {
+    if cli.slurp || cli.null_input || !matches!(format, Format::Json | Format::Jsonl) {
+        return None;
+    }
+    if readers.is_empty() || !readers.iter().all(DocumentReader::is_jsonl) {
+        return None;
+    }
+    let total: usize = readers.iter().map(DocumentReader::remaining_len).sum();
+    if total < PARALLEL_MIN_BYTES || !query_is_per_input(query) {
+        return None;
+    }
+    let workers = thread::available_parallelism().ok()?.get();
+    (workers > 1).then_some(workers)
+}
+
+/// What each parallel worker needs to evaluate its chunks. The parsed query
+/// holds `Rc`s, so every worker parses its own copy.
+struct ParallelQuery<'a> {
+    expression: &'a str,
+    parse_options: &'a ParseOptions,
+    bindings: &'a ObjectMap,
+    cli: &'a Cli,
+    format: Format,
+}
+
+/// One chunk's rendered results, and how its evaluation ended.
+struct ChunkOutput {
+    rendered: RenderedChunk,
+    result: Result<(), AqError>,
+}
+
+/// Results rendered into memory by a buffered `ResultWriter`.
+struct RenderedChunk {
+    bytes: Vec<u8>,
+    /// Input errors, each with the length of `bytes` when it was raised.
+    errors: Vec<(usize, String)>,
+    /// The `-e` status of the last result, if there was one.
+    last_status: Option<i32>,
+    /// Whether the last input failed, if there were any inputs.
+    last_input_failed: Option<bool>,
+}
+
+/// Hands out chunks in order, never more than `window` ahead of the chunk
+/// being written, so finished output waiting to be written stays bounded.
+struct ChunkQueue {
+    state: Mutex<ChunkQueueState>,
+    ready: Condvar,
+    window: usize,
+}
+
+struct ChunkQueueState {
+    chunks: std::iter::Enumerate<std::vec::IntoIter<DocumentReader>>,
+    next: usize,
+    written: usize,
+    stopped: bool,
+}
+
+impl ChunkQueue {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ChunkQueueState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn take(&self) -> Option<(usize, DocumentReader)> {
+        let mut state = self.lock();
+        while !state.stopped && state.next >= state.written + self.window {
+            state = self
+                .ready
+                .wait(state)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        if state.stopped {
+            return None;
+        }
+        let chunk = state.chunks.next()?;
+        state.next += 1;
+        Some(chunk)
+    }
+
+    fn mark_written(&self) {
+        self.lock().written += 1;
+        self.ready.notify_all();
+    }
+
+    fn stop(&self) {
+        self.lock().stopped = true;
+        self.ready.notify_all();
+    }
+}
+
+/// Evaluates JSONL chunks on `workers` threads and writes their results in
+/// input order. Output and errors match `evaluate_inputs`: everything before
+/// the first failing input is written, then its error is returned.
+fn evaluate_inputs_parallel(
+    query: &ParallelQuery<'_>,
+    readers: Vec<DocumentReader>,
+    workers: usize,
+    output: &mut ResultWriter<'_>,
+) -> Result<(), AqError> {
+    let chunks: Vec<DocumentReader> = readers
+        .into_iter()
+        .flat_map(|reader| reader.split_jsonl(PARALLEL_CHUNK_BYTES))
+        .collect();
+    let chunk_count = chunks.len();
+    let workers = workers.min(chunk_count);
+    let queue = ChunkQueue {
+        state: Mutex::new(ChunkQueueState {
+            chunks: chunks.into_iter().enumerate(),
+            next: 0,
+            written: 0,
+            stopped: false,
+        }),
+        ready: Condvar::new(),
+        window: workers * 2,
+    };
+    let (sender, receiver) = mpsc::channel::<(usize, ChunkOutput)>();
+    thread::scope(|scope| {
+        let result = (|| {
+            for _ in 0..workers {
+                let sender = sender.clone();
+                let queue = &queue;
+                thread::Builder::new()
+                    .stack_size(CLI_WORKER_STACK_SIZE)
+                    .spawn_scoped(scope, move || {
+                        while let Some((index, reader)) = queue.take() {
+                            if sender.send((index, evaluate_chunk(query, reader))).is_err() {
+                                break;
+                            }
+                        }
+                    })
+                    .map_err(|error| {
+                        AqError::message(format!("failed to spawn aq worker thread: {error}"))
+                    })?;
+            }
+            drop(sender);
+            let mut finished = BTreeMap::new();
+            for next in 0..chunk_count {
+                let chunk = loop {
+                    if let Some(chunk) = finished.remove(&next) {
+                        break chunk;
+                    }
+                    let (index, chunk) = receiver
+                        .recv()
+                        .map_err(|_| AqError::message("aq worker thread exited early"))?;
+                    finished.insert(index, chunk);
+                };
+                output.append_chunk(chunk.rendered)?;
+                chunk.result?;
+                queue.mark_written();
+            }
+            Ok(())
+        })();
+        queue.stop();
+        result
+    })
+}
+
+fn evaluate_chunk(query: &ParallelQuery<'_>, reader: DocumentReader) -> ChunkOutput {
+    let mut writer = ResultWriter::buffered(query.cli, query.format);
+    let result = parse_with_options(query.expression, query.parse_options).and_then(|parsed| {
+        evaluate_inputs(
+            &parsed,
+            query.bindings,
+            vec![reader],
+            query.cli,
+            &mut writer,
+        )
+    });
+    ChunkOutput {
+        rendered: writer.into_chunk(),
+        result,
+    }
+}
+
+/// Writes results as they are produced. TOML and table output need every
+/// result before rendering, so those are collected and written at the end.
+struct ResultWriter<'a> {
+    cli: &'a Cli,
+    format: Format,
+    options: RenderOptions,
+    buffer: Vec<u8>,
+    collected: Option<Vec<Value>>,
+    wrote_any: bool,
+    last_status: i32,
+    /// Whether to write to stdout as the buffer fills, rather than keep it.
+    flushes: bool,
+    /// Input errors held back by a buffered writer; see `RenderedChunk`.
+    errors: Vec<(usize, String)>,
+    /// Whether the last input evaluated failed, which sets exit status 5.
+    last_input_failed: Option<bool>,
+}
+
+impl<'a> ResultWriter<'a> {
+    const FLUSH_BYTES: usize = 256 * 1024;
+
+    fn new(cli: &'a Cli, format: Format) -> Self {
+        Self {
+            cli,
+            format,
+            options: cli.render_options(),
+            buffer: Vec::with_capacity(Self::FLUSH_BYTES),
+            collected: matches!(format, Format::Toml | Format::Table).then(Vec::new),
+            wrote_any: false,
+            last_status: 4,
+            flushes: true,
+            errors: Vec::new(),
+            last_input_failed: None,
+        }
+    }
+
+    /// A writer that keeps everything in memory, for a parallel chunk.
+    fn buffered(cli: &'a Cli, format: Format) -> Self {
+        Self {
+            flushes: false,
+            ..Self::new(cli, format)
+        }
+    }
+
+    fn into_chunk(self) -> RenderedChunk {
+        RenderedChunk {
+            last_status: self.wrote_any.then_some(self.last_status),
+            bytes: self.buffer,
+            errors: self.errors,
+            last_input_failed: self.last_input_failed,
+        }
+    }
+
+    /// Writes a chunk that `into_chunk` produced, with its errors in place.
+    fn append_chunk(&mut self, chunk: RenderedChunk) -> Result<(), AqError> {
+        if let Some(status) = chunk.last_status {
+            self.last_status = status;
+            self.wrote_any = true;
+        }
+        if chunk.last_input_failed.is_some() {
+            self.last_input_failed = chunk.last_input_failed;
+        }
+        let mut written = 0;
+        for (offset, message) in &chunk.errors {
+            self.buffer
+                .extend_from_slice(&chunk.bytes[written..*offset]);
+            written = *offset;
+            self.write_error(message)?;
+        }
+        self.buffer.extend_from_slice(&chunk.bytes[written..]);
+        if self.buffer.len() >= Self::FLUSH_BYTES {
+            write_stdout(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// Reports an input's runtime error after the results before it.
+    fn report_input_error(&mut self, error: &AqError) -> Result<(), AqError> {
+        self.last_input_failed = Some(true);
+        let message = error.to_string();
+        if self.flushes {
+            self.write_error(&message)
+        } else {
+            self.errors.push((self.buffer.len(), message));
+            Ok(())
+        }
+    }
+
+    fn write_error(&mut self, message: &str) -> Result<(), AqError> {
+        write_stdout(&self.buffer)?;
+        self.buffer.clear();
+        eprintln!("{message}");
+        Ok(())
+    }
+
+    fn write(&mut self, value: Value) -> Result<(), AqError> {
+        self.last_status = match value {
+            Value::Null | Value::Bool(false) => 1,
+            _ => 0,
+        };
+        if let Some(collected) = &mut self.collected {
+            collected.push(value);
+            return Ok(());
+        }
+        let start = self.buffer.len();
+        let json_output = matches!(self.format, Format::Json | Format::Jsonl);
+        // jq's `-a` prints strings as JSON even in raw modes.
+        let raw_string = self.options.raw_output
+            && !(self.options.ascii_output && json_output)
+            && matches!(value.untagged(), Value::String(_));
+        if self.cli.seq && json_output && !raw_string {
+            self.buffer.push(0x1e);
+        }
+        let plain_json = json_output && !self.cli.use_color() && !self.options.raw_output;
+        let ascii_raw_string = self.options.raw_output
+            && self.options.ascii_output
+            && json_output
+            && matches!(value.untagged(), Value::String(_));
+        if ascii_raw_string {
+            let options = RenderOptions {
+                raw_output: false,
+                compact: true,
+                ..self.options
+            };
+            append_json_line(&mut self.buffer, &value, options, true)?;
+            self.buffer.pop();
+            self.buffer
+                .extend_from_slice(self.options.terminator.as_bytes());
+        } else if plain_json {
+            let compact = self.format == Format::Jsonl;
+            append_json_line(&mut self.buffer, &value, self.options, compact)?;
+        } else {
+            if self.format == Format::Yaml && !self.options.raw_output && self.wrote_any {
+                self.buffer.extend_from_slice(b"---\n");
+            }
+            let rendered = render(std::slice::from_ref(&value), self.format, self.options)?;
+            let rendered = maybe_colorize_stdout(self.cli, self.format, rendered);
+            self.buffer.extend_from_slice(rendered.as_bytes());
+        }
+        self.wrote_any = true;
+        if self.buffer.len() - start >= RETAIN_INPUT_BYTES {
+            retain_until_exit(&value);
+        }
+        if self.flushes && (self.cli.unbuffered || self.buffer.len() >= Self::FLUSH_BYTES) {
+            write_stdout(&self.buffer)?;
+            self.buffer.clear();
+        }
+        Ok(())
+    }
+
+    /// The exit code: 5 when the last input failed, as in jq, and otherwise
+    /// the `-e` status of the results written so far.
+    fn exit_status(&self) -> i32 {
+        if self.last_input_failed == Some(true) {
+            5
+        } else if self.cli.exit_status {
+            self.last_status
+        } else {
+            0
+        }
+    }
+
+    /// Writes whatever is pending. After a failed evaluation, collected
+    /// results are written only if there are any, as partial output.
+    fn finish(mut self, succeeded: bool) -> Result<(), AqError> {
+        if let Some(collected) = self.collected.take() {
+            if succeeded || !collected.is_empty() {
+                let rendered = render(&collected, self.format, self.options)?;
+                let rendered = maybe_colorize_stdout(self.cli, self.format, rendered);
+                self.buffer.extend_from_slice(rendered.as_bytes());
+            }
+            std::mem::forget(collected);
+        }
+        write_stdout(&self.buffer)
+    }
+}
+
+fn open_query_inputs(
+    cli: &Cli,
     input_files: &[PathBuf],
-    mut read_stdin: ReadStdin,
-    mut read_path: ReadPath,
-) -> Result<(Vec<InputDocument>, bool), AqError>
-where
-    ReadStdin: FnMut() -> Result<Vec<InputDocument>, AqError>,
-    ReadPath: FnMut(&Path) -> Result<Vec<InputDocument>, AqError>,
-{
-    let mut documents = Vec::new();
+    detect_conflicts: DetectConflictPolicy,
+    reads_inputs: bool,
+) -> Result<Vec<DocumentReader>, AqError> {
+    let open_stdin = || {
+        DocumentReader::open_stdin(
+            cli.input_format,
+            cli.raw_input,
+            detect_conflicts,
+            cli.tabular_coercion,
+        )
+    };
+    if input_files.is_empty() {
+        if cli.null_input && (!reads_inputs || std::io::stdin().is_terminal()) {
+            return Ok(Vec::new());
+        }
+        return Ok(vec![open_stdin()?]);
+    }
     let mut stdin_consumed = false;
-    for file in input_files {
-        if is_stdin_sentinel(file) {
+    input_files
+        .iter()
+        .map(|file| {
+            if !is_stdin_sentinel(file) {
+                return DocumentReader::open_path(
+                    file,
+                    cli.input_format,
+                    cli.raw_input,
+                    detect_conflicts,
+                    cli.tabular_coercion,
+                );
+            }
             if stdin_consumed {
                 return Err(AqError::message(
                     "stdin may be referenced at most once with `-`",
                 ));
             }
-            documents.extend(read_stdin()?);
             stdin_consumed = true;
-        } else {
-            documents.extend(read_path(file)?);
-        }
-    }
-    Ok((documents, stdin_consumed))
+            open_stdin()
+        })
+        .collect()
 }
 
-struct PartialDocumentEvaluation {
-    values: Vec<Value>,
-    error: AqError,
-}
-
-fn evaluate_documents_preserving_partial(
-    query: &crate::query::Query,
-    bindings: &IndexMap<String, Value>,
+fn logical_input_stream(
     documents: Vec<InputDocument>,
     slurp: bool,
-    null_input: bool,
-) -> Result<Vec<Value>, PartialDocumentEvaluation> {
-    let context = EvaluationContext::from_remaining_inputs(logical_input_stream(documents, slurp));
-    if null_input {
-        return evaluate_with_bindings_and_context_preserving_partial(
-            query,
-            &Value::Null,
-            bindings,
-            &context,
-        )
-        .map(|values| values.into_vec())
-        .map_err(|partial| PartialDocumentEvaluation {
-            values: partial.values,
-            error: partial.error,
-        });
-    }
-
-    let mut out = Vec::new();
-    while let Some(input) = context.pop_next_input() {
-        match evaluate_with_bindings_and_context_preserving_partial(
-            query, &input, bindings, &context,
-        ) {
-            Ok(values) => out.extend(values.into_vec()),
-            Err(partial) => {
-                out.extend(partial.values);
-                return Err(PartialDocumentEvaluation {
-                    values: out,
-                    error: partial.error,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn logical_input_stream(documents: Vec<InputDocument>, slurp: bool) -> Vec<Value> {
+) -> Vec<(Value, Option<String>)> {
     if slurp {
-        return vec![Value::Array(
-            documents
-                .into_iter()
-                .map(|document| document.value)
-                .collect(),
+        return vec![(
+            Value::array(
+                documents
+                    .into_iter()
+                    .map(|document| document.value)
+                    .collect(),
+            ),
+            None,
         )];
     }
 
     documents
         .into_iter()
-        .map(|document| document.value)
+        .map(|document| (document.value, document.source))
         .collect()
 }
 
@@ -2633,7 +3180,7 @@ fn evaluate_starlark_documents(
             starlark_format_name(&input_formats),
             base_dir.to_path_buf(),
         );
-        let array = Value::Array(
+        let array = Value::array(
             documents
                 .into_iter()
                 .map(|document| document.value)
@@ -2683,16 +3230,18 @@ fn starlark_base_dir(cli: &Cli) -> Result<PathBuf, AqError> {
 fn run_streaming(
     cli: &Cli,
     query: &crate::query::Query,
-    bindings: &IndexMap<String, Value>,
+    bindings: &ObjectMap,
     detect_conflicts: DetectConflictPolicy,
 ) -> Result<i32, AqError> {
     if cli.slurp {
-        return Err(AqError::message("cannot combine --stream with --slurp"));
+        return Err(AqError::message(
+            "cannot combine --line-stream with --slurp",
+        ));
     }
 
     if cli.null_input {
         return Err(AqError::message(
-            "--stream does not support --null-input in this slice because stream mode requires line-oriented input; rerun without --stream",
+            "--line-stream does not support --null-input in this slice because stream mode requires line-oriented input; rerun without --line-stream",
         ));
     }
 
@@ -2757,7 +3306,7 @@ fn stream_reader<R: BufRead>(
     path: Option<&std::path::Path>,
     cli: &Cli,
     query: &crate::query::Query,
-    bindings: &IndexMap<String, Value>,
+    bindings: &ObjectMap,
     detect_conflicts: DetectConflictPolicy,
     stdout: &mut dyn Write,
 ) -> Result<(), AqError> {
@@ -2862,22 +3411,19 @@ fn unsupported_stream_input_message(
         None => String::new(),
     };
     let mut message = format!(
-        "--stream currently supports only jsonl input or --raw-input, not {detected}{source}"
+        "--line-stream currently supports only jsonl input or --raw-input, not {detected}{source}"
     );
     match detected {
         Format::Json => {
-            message.push_str("; rerun without --stream for document-at-a-time evaluation")
+            message.push_str("; rerun without --line-stream for document-at-a-time evaluation")
         }
         Format::Toml | Format::Yaml => {
-            message.push_str("; rerun without --stream for document-at-a-time evaluation because ");
-            message.push_str(match detected {
-                Format::Toml => "toml input is document-oriented in this slice",
-                Format::Yaml => "yaml input is document-oriented in this slice",
-                _ => unreachable!(),
-            });
+            message.push_str(&format!(
+                "; rerun without --line-stream for document-at-a-time evaluation because {detected} input is document-oriented in this slice"
+            ));
         }
         Format::Csv | Format::Tsv => {
-            message.push_str("; rerun without --stream for file-at-a-time tabular evaluation or convert the input to jsonl first");
+            message.push_str("; rerun without --line-stream for file-at-a-time tabular evaluation or convert the input to jsonl first");
         }
         Format::Table => {
             message.push_str("; table is an output-only format");
@@ -2885,7 +3431,7 @@ fn unsupported_stream_input_message(
         Format::Jsonl => {}
     }
     if detected == Format::Json && looks_like_single_json_line(preview) {
-        message.push_str(" or pass -f jsonl if the input is one JSON value per line");
+        message.push_str(" or pass -p jsonl if the input is one JSON value per line");
     }
     message
 }
@@ -2912,7 +3458,7 @@ fn default_stream_output_format(cli: &Cli, input_format: Format) -> Format {
 struct StreamPlan<'a> {
     cli: &'a Cli,
     query: &'a crate::query::Query,
-    bindings: &'a IndexMap<String, Value>,
+    bindings: &'a ObjectMap,
     output_format: Format,
     render_options: RenderOptions,
 }
@@ -2926,43 +3472,42 @@ fn stream_line(
     stdout: &mut dyn Write,
 ) -> Result<(), AqError> {
     let trimmed = line.trim_end_matches(['\n', '\r']);
-    let value = match input_format {
-        Format::Jsonl => {
-            if trimmed.trim().is_empty() {
-                return Ok(());
+    let value =
+        match input_format {
+            Format::Jsonl => {
+                if trimmed.trim().is_empty() {
+                    return Ok(());
+                }
+                parse_json_str(trimmed).map_err(|error| AqError::ParseInput {
+                    format: "jsonl",
+                    message: stream_jsonl_parse_location(path, line_number, &error),
+                })?
             }
-            parse_json_str(trimmed).map_err(|error| AqError::ParseInput {
-                format: "jsonl",
-                message: stream_jsonl_parse_location(path, line_number, &error),
-            })?
-        }
-        Format::Json => Value::String(trimmed.to_string()),
-        Format::Toml => {
-            return Err(AqError::message(
-                "--stream does not support toml input in this slice",
-            ))
-        }
-        Format::Yaml => {
-            return Err(AqError::message(
-                "--stream does not support yaml input in this slice",
-            ))
-        }
-        Format::Csv => {
-            return Err(AqError::message(
-                "--stream does not support csv input in this slice",
-            ))
-        }
-        Format::Tsv => {
-            return Err(AqError::message(
-                "--stream does not support tsv input in this slice",
-            ))
-        }
-        Format::Table => {
-            return Err(AqError::message(
-                "--stream does not support table input because table is an output-only format",
-            ))
-        }
-    };
+            Format::Json => Value::String(trimmed.to_string()),
+            Format::Toml => {
+                return Err(AqError::message(
+                    "--line-stream does not support toml input in this slice",
+                ))
+            }
+            Format::Yaml => {
+                return Err(AqError::message(
+                    "--line-stream does not support yaml input in this slice",
+                ))
+            }
+            Format::Csv => {
+                return Err(AqError::message(
+                    "--line-stream does not support csv input in this slice",
+                ))
+            }
+            Format::Tsv => {
+                return Err(AqError::message(
+                    "--line-stream does not support tsv input in this slice",
+                ))
+            }
+            Format::Table => return Err(AqError::message(
+                "--line-stream does not support table input because table is an output-only format",
+            )),
+        };
 
     let results = evaluate_with_bindings_and_context(
         plan.query,
@@ -3000,6 +3545,13 @@ fn stream_record_location(path: Option<&std::path::Path>, line_number: usize) ->
     }
 }
 
+fn write_stdout(bytes: &[u8]) -> Result<(), AqError> {
+    std::io::stdout()
+        .lock()
+        .write_all(bytes)
+        .map_err(|error| AqError::io(None, error))
+}
+
 fn maybe_colorize_stdout(cli: &Cli, format: Format, rendered: String) -> String {
     if cli.use_color() && !cli.uses_raw_output() {
         colorize(&rendered, format)
@@ -3008,6 +3560,7 @@ fn maybe_colorize_stdout(cli: &Cli, format: Format, rendered: String) -> String 
     }
 }
 
+#[cfg(feature = "starlark")]
 fn append_output_terminator(mut text: String, terminator: OutputTerminator) -> String {
     match terminator {
         OutputTerminator::Newline => text.push('\n'),
@@ -3027,115 +3580,24 @@ fn load_documents(
         return Ok(vec![InputDocument {
             value: Value::Null,
             format: cli.input_format.unwrap_or(Format::Json),
+            source: None,
         }]);
     }
 
-    if input_files.is_empty() {
-        return read_stdin_with_tabular_coercion(
-            cli.input_format,
-            cli.raw_input,
-            detect_conflicts,
-            cli.tabular_coercion,
-        );
-    }
-
-    let (documents, _) = load_input_documents_from_paths(
-        input_files,
-        || {
-            read_stdin_with_tabular_coercion(
-                cli.input_format,
-                cli.raw_input,
-                detect_conflicts,
-                cli.tabular_coercion,
-            )
-        },
-        |file| {
-            read_path_with_tabular_coercion(
-                file,
-                cli.input_format,
-                cli.raw_input,
-                detect_conflicts,
-                cli.tabular_coercion,
-            )
-        },
-    )?;
-    Ok(documents)
-}
-
-fn load_query_documents(
-    cli: &Cli,
-    input_files: &[PathBuf],
-    detect_conflicts: DetectConflictPolicy,
-) -> Result<Vec<InputDocument>, AqError> {
-    if input_files.is_empty() {
-        if cli.null_input && std::io::stdin().is_terminal() {
-            return Ok(Vec::new());
+    let mut documents = Vec::new();
+    for reader in open_query_inputs(cli, input_files, detect_conflicts, false)? {
+        let format = reader.format().unwrap_or(Format::Json);
+        let source = reader.source().map(str::to_string);
+        for document in reader {
+            let (value, _) = document?;
+            documents.push(InputDocument {
+                value,
+                format,
+                source: source.clone(),
+            });
         }
-        return read_query_stdin(
-            cli.input_format,
-            cli.raw_input,
-            detect_conflicts,
-            cli.tabular_coercion,
-        );
     }
-
-    let (documents, _) = load_input_documents_from_paths(
-        input_files,
-        || {
-            read_query_stdin(
-                cli.input_format,
-                cli.raw_input,
-                detect_conflicts,
-                cli.tabular_coercion,
-            )
-        },
-        |file| {
-            read_path_with_tabular_coercion(
-                file,
-                cli.input_format,
-                cli.raw_input,
-                detect_conflicts,
-                cli.tabular_coercion,
-            )
-        },
-    )?;
     Ok(documents)
-}
-
-fn read_query_stdin(
-    override_format: Option<Format>,
-    raw_input: bool,
-    detect_conflicts: DetectConflictPolicy,
-    tabular_coercion: TabularCoercion,
-) -> Result<Vec<InputDocument>, AqError> {
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::stdin(), &mut bytes)
-        .map_err(|error| AqError::io(None, error))?;
-    if bytes.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let input = String::from_utf8(bytes)
-        .map_err(|error| AqError::message(format!("input is not valid UTF-8: {error}")))?;
-
-    if raw_input {
-        return Ok(input
-            .lines()
-            .map(|line| InputDocument {
-                value: Value::String(line.to_string()),
-                format: Format::Json,
-            })
-            .collect());
-    }
-
-    let format =
-        override_format.unwrap_or_else(|| detect_format_for_input(None, &input, detect_conflicts));
-    let documents =
-        crate::format::parse_text_with_tabular_coercion(&input, format, tabular_coercion)?;
-    Ok(documents
-        .into_iter()
-        .map(|value| InputDocument { value, format })
-        .collect())
 }
 
 fn resolve_detect_conflicts(

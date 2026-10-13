@@ -1,6 +1,6 @@
 use std::borrow::Cow;
-use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::hash::{Hash, Hasher};
@@ -8,42 +8,36 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::rc::Weak;
-use std::thread;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use base64::engine::general_purpose::{
-    STANDARD as BASE64_STANDARD, STANDARD_NO_PAD as BASE64_STANDARD_NO_PAD,
-};
-use base64::DecodeError as Base64DecodeError;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
-use bigdecimal::BigDecimal;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime, Timelike};
+use fancy_regex::{Regex, RegexBuilder};
 use indexmap::IndexMap;
-use regex::{Regex, RegexBuilder};
 
 use crate::error::AqError;
 use crate::value::{
-    datetime_at_midnight, parse_common_datetime_string, DecimalValue, Value, MAX_JSON_PRINT_DEPTH,
+    datetime_at_midnight, parse_common_datetime_string, DecimalValue, ObjectMap, Value, ValueMap,
 };
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Query {
     functions: Vec<FunctionDef>,
     outputs: Vec<Pipeline>,
-    imported_values: IndexMap<String, Value>,
+    imported_values: ObjectMap,
     module_info: Option<ModuleInfo>,
 }
 
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_992;
+/// Native stack the evaluator and parser may use before failing with an error
+/// instead of overflowing. The CLI runs on a 256 MiB worker thread
+/// (`CLI_WORKER_STACK_SIZE` in app.rs); this must stay below that.
+const STACK_BUDGET: usize = 240 * 1024 * 1024;
 const MAX_AUTO_GROW_ARRAY_INDEX: usize = 67_108_864;
-const LARGE_VALUE_STACK_SIZE: usize = 64 * 1024 * 1024;
-const LARGE_VALUE_STACK_THRESHOLD: usize = 256;
 const MAX_REPEATED_STRING_BYTES: usize = 1_073_741_824;
-const POW2_LOG2_SAFE_MIN_EXP: f64 = -1022.0;
-const POW2_LOG2_SAFE_MAX_EXP: f64 = 1023.0;
 const RFC3339_UTC_SECONDS_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
-const JSON_SKIP_MARKER: &str = "<skipped: too deep>";
-
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParseOptions {
     module_dir: Option<PathBuf>,
@@ -82,7 +76,7 @@ enum Expr {
     },
     FunctionCall {
         name: String,
-        args: Vec<Query>,
+        args: Rc<[Query]>,
     },
     Variable(String),
     Access {
@@ -166,14 +160,14 @@ struct ObjectBindingField {
 #[derive(Debug, Clone, PartialEq)]
 struct FunctionDef {
     name: String,
-    params: Vec<String>,
-    body: Query,
-    captured_values: IndexMap<String, Value>,
+    params: Rc<[String]>,
+    body: Rc<Query>,
+    captured_values: ObjectMap,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 struct ModuleInfo {
-    metadata: IndexMap<String, Value>,
+    metadata: ObjectMap,
     deps: Vec<ModuleDependency>,
     defs: Vec<String>,
 }
@@ -191,7 +185,7 @@ impl ModuleInfo {
         let mut object = self.metadata.clone();
         object.insert(
             "deps".to_string(),
-            Value::Array(
+            Value::array(
                 self.deps
                     .iter()
                     .map(ModuleDependency::to_value)
@@ -200,7 +194,7 @@ impl ModuleInfo {
         );
         object.insert(
             "defs".to_string(),
-            Value::Array(
+            Value::array(
                 self.defs
                     .iter()
                     .cloned()
@@ -208,13 +202,13 @@ impl ModuleInfo {
                     .collect::<Vec<_>>(),
             ),
         );
-        Value::Object(object)
+        Value::object(object)
     }
 }
 
 impl ModuleDependency {
     fn to_value(&self) -> Value {
-        let mut object = IndexMap::new();
+        let mut object = IndexMap::default();
         if let Some(search) = &self.search {
             object.insert("search".to_string(), Value::String(search.clone()));
         }
@@ -223,7 +217,7 @@ impl ModuleDependency {
         }
         object.insert("is_data".to_string(), Value::Bool(self.is_data));
         object.insert("relpath".to_string(), Value::String(self.relpath.clone()));
-        Value::Object(object)
+        Value::object(object)
     }
 }
 
@@ -263,14 +257,16 @@ impl PartialOrd for FunctionKey {
 #[derive(Debug, Clone)]
 enum FunctionBinding {
     User {
-        params: Vec<String>,
-        body: Query,
-        captured_values: IndexMap<String, Value>,
+        params: Rc<[String]>,
+        body: Rc<Query>,
+        captured_values: Vars,
         captured_scope: Weak<FunctionScope>,
     },
+    /// The `index`th argument of a call, evaluated in the caller's scope.
     Arg {
-        query: Query,
-        captured_values: IndexMap<String, Value>,
+        args: Rc<[Query]>,
+        index: usize,
+        captured_values: Vars,
         captured_scope: Rc<FunctionScope>,
     },
 }
@@ -290,7 +286,7 @@ struct ModuleLoader {
 #[derive(Debug, Default)]
 struct DirectiveImport {
     functions: Vec<FunctionDef>,
-    imported_values: IndexMap<String, Value>,
+    imported_values: ObjectMap,
     dependency: Option<ModuleDependency>,
 }
 
@@ -411,6 +407,26 @@ enum BuiltinExpr {
     Infinite,
     Nan,
     IsNan,
+    Math(MathFunction),
+    Math2 {
+        function: MathFunction2,
+        left: Box<Query>,
+        right: Box<Query>,
+    },
+    /// `fma(x; y; z)`: `x * y + z` with a single rounding.
+    Fma(Box<[Query; 3]>),
+    /// `format(name)`: the `@name` format applied to the input.
+    FormatNamed(Box<Expr>),
+    /// Writes the input to stderr as compact JSON and passes it on.
+    Stderr,
+    /// Ends the program with exit status 0 and no further output.
+    Halt,
+    /// Ends the program, writing the input to stderr, with exit status 5 or
+    /// the given code.
+    HaltError(Option<Box<Expr>>),
+    LocalTime,
+    InputFilename,
+    InputLineNumber,
     Test {
         regex: Box<Query>,
         flags: Option<Box<Query>>,
@@ -514,6 +530,8 @@ enum BuiltinExpr {
     ToStream,
     LeafPaths,
     Indices(Box<Expr>),
+    /// jq's internal `_strindices`: `indices` for strings only.
+    StrIndices(Box<Expr>),
     IndexInput(Box<Query>),
     IndexStream {
         source: Box<Query>,
@@ -528,6 +546,266 @@ enum BuiltinExpr {
     FromJson,
     Explode,
     Implode,
+}
+
+/// One-argument libm-style filters that jq exposes and aq has no dedicated
+/// implementation for elsewhere.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MathFunction {
+    Acosh,
+    Asinh,
+    Atanh,
+    Cbrt,
+    Cosh,
+    Sinh,
+    Tanh,
+    Exp10,
+    Expm1,
+    Log1p,
+    Logb,
+    Rint,
+    Significand,
+    Trunc,
+    Frexp,
+    Modf,
+    IsInfinite,
+    IsNormal,
+    IsFinite,
+    /// `select(isinfinite | not)`: yields its input or nothing.
+    Finites,
+    /// `select(isnormal)`: yields its input or nothing.
+    Normals,
+    /// jq's `gamma` and `lgamma`: the log of the absolute gamma function.
+    Lgamma,
+    Tgamma,
+    /// `[lgamma, sign of gamma]`.
+    LgammaR,
+    Erf,
+    Erfc,
+    J0,
+    J1,
+    Y0,
+    Y1,
+}
+
+impl MathFunction {
+    const ALL: [(&'static str, Self); 32] = [
+        ("acosh", Self::Acosh),
+        ("asinh", Self::Asinh),
+        ("atanh", Self::Atanh),
+        ("cbrt", Self::Cbrt),
+        ("cosh", Self::Cosh),
+        ("sinh", Self::Sinh),
+        ("tanh", Self::Tanh),
+        ("exp10", Self::Exp10),
+        ("expm1", Self::Expm1),
+        ("log1p", Self::Log1p),
+        ("logb", Self::Logb),
+        ("nearbyint", Self::Rint),
+        ("rint", Self::Rint),
+        ("significand", Self::Significand),
+        ("trunc", Self::Trunc),
+        ("frexp", Self::Frexp),
+        ("modf", Self::Modf),
+        ("isinfinite", Self::IsInfinite),
+        ("isnormal", Self::IsNormal),
+        ("isfinite", Self::IsFinite),
+        ("finites", Self::Finites),
+        ("normals", Self::Normals),
+        ("gamma", Self::Lgamma),
+        ("lgamma", Self::Lgamma),
+        ("tgamma", Self::Tgamma),
+        ("lgamma_r", Self::LgammaR),
+        ("erf", Self::Erf),
+        ("erfc", Self::Erfc),
+        ("j0", Self::J0),
+        ("j1", Self::J1),
+        ("y0", Self::Y0),
+        ("y1", Self::Y1),
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, function)| *function)
+    }
+
+    fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, function)| *function == self)
+            .map_or("math", |(name, _)| name)
+    }
+
+    fn apply(self, value: &Value) -> Result<Value, AqError> {
+        let x = numeric_to_f64_lossy(value).ok_or_else(|| {
+            AqError::Query(format!(
+                "{} is not defined for {}",
+                self.name(),
+                kind_name(value)
+            ))
+        })?;
+        let number = |value: f64| normalize_number_value(value);
+        Ok(match self {
+            Self::Acosh => number(x.acosh()),
+            Self::Asinh => number(x.asinh()),
+            Self::Atanh => number(x.atanh()),
+            Self::Cbrt => number(x.cbrt()),
+            Self::Cosh => number(x.cosh()),
+            Self::Sinh => number(x.sinh()),
+            Self::Tanh => number(x.tanh()),
+            Self::Exp10 => number(10f64.powf(x)),
+            Self::Expm1 => number(x.exp_m1()),
+            Self::Log1p => number(x.ln_1p()),
+            Self::Logb => number(match frexp(x) {
+                _ if x == 0.0 => f64::NEG_INFINITY,
+                _ if !x.is_finite() => x.abs(),
+                (_, exponent) => f64::from(exponent - 1),
+            }),
+            Self::Rint => number(x.round_ties_even()),
+            Self::Significand => number(match frexp(x) {
+                _ if x == 0.0 || !x.is_finite() => x,
+                (mantissa, _) => mantissa * 2.0,
+            }),
+            Self::Trunc => number(x.trunc()),
+            Self::Frexp => {
+                let (mantissa, exponent) = frexp(x);
+                Value::array(vec![number(mantissa), Value::Integer(i64::from(exponent))])
+            }
+            Self::Modf => {
+                let integral = x.trunc();
+                let fractional = if x.is_infinite() { 0.0 } else { x - integral };
+                Value::array(vec![number(fractional), number(integral)])
+            }
+            Self::IsInfinite => Value::Bool(x.is_infinite()),
+            Self::IsNormal | Self::Normals => Value::Bool(x.is_normal()),
+            Self::IsFinite | Self::Finites => Value::Bool(!x.is_infinite()),
+            Self::Lgamma => number(libm::lgamma(x)),
+            Self::Tgamma => number(libm::tgamma(x)),
+            Self::LgammaR => {
+                let (value, sign) = libm::lgamma_r(x);
+                Value::array(vec![number(value), Value::Integer(i64::from(sign))])
+            }
+            Self::Erf => number(libm::erf(x)),
+            Self::Erfc => number(libm::erfc(x)),
+            Self::J0 => number(libm::j0(x)),
+            Self::J1 => number(libm::j1(x)),
+            Self::Y0 => number(libm::y0(x)),
+            Self::Y1 => number(libm::y1(x)),
+        })
+    }
+}
+
+/// Two-argument libm-style filters such as `atan2(y; x)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MathFunction2 {
+    Atan2,
+    Copysign,
+    Drem,
+    Fdim,
+    Fmax,
+    Fmin,
+    Fmod,
+    Hypot,
+    Ldexp,
+    Nextafter,
+    Remainder,
+    /// `jn(n; x)`: Bessel function of the first kind of order `n`.
+    Jn,
+    /// `yn(n; x)`: Bessel function of the second kind of order `n`.
+    Yn,
+}
+
+impl MathFunction2 {
+    const ALL: [(&'static str, Self); 16] = [
+        ("atan2", Self::Atan2),
+        ("copysign", Self::Copysign),
+        ("drem", Self::Drem),
+        ("fdim", Self::Fdim),
+        ("fmax", Self::Fmax),
+        ("fmin", Self::Fmin),
+        ("fmod", Self::Fmod),
+        ("hypot", Self::Hypot),
+        ("ldexp", Self::Ldexp),
+        ("scalb", Self::Ldexp),
+        ("scalbln", Self::Ldexp),
+        ("nextafter", Self::Nextafter),
+        ("nexttoward", Self::Nextafter),
+        ("remainder", Self::Remainder),
+        ("jn", Self::Jn),
+        ("yn", Self::Yn),
+    ];
+
+    fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .iter()
+            .find(|(candidate, _)| *candidate == name)
+            .map(|(_, function)| *function)
+    }
+
+    fn name(self) -> &'static str {
+        Self::ALL
+            .iter()
+            .find(|(_, function)| *function == self)
+            .map_or("math", |(name, _)| name)
+    }
+
+    fn apply(self, x: f64, y: f64) -> Value {
+        normalize_number_value(match self {
+            Self::Atan2 => x.atan2(y),
+            Self::Copysign => x.copysign(y),
+            Self::Drem => x - (x / y).round_ties_even() * y,
+            Self::Fdim => {
+                if x > y {
+                    x - y
+                } else {
+                    0.0
+                }
+            }
+            Self::Fmax => x.max(y),
+            Self::Fmin => x.min(y),
+            Self::Fmod => x % y,
+            Self::Hypot => x.hypot(y),
+            Self::Ldexp => x * 2f64.powf(y.trunc()),
+            Self::Nextafter => next_after(x, y),
+            Self::Remainder => libm::remainder(x, y),
+            Self::Jn => libm::jn(x as i32, y),
+            Self::Yn => libm::yn(x as i32, y),
+        })
+    }
+}
+
+/// Splits `value` into a mantissa in `[0.5, 1)` and a power of two, like C's
+/// `frexp`.
+fn frexp(value: f64) -> (f64, i32) {
+    if value == 0.0 || !value.is_finite() {
+        return (value, 0);
+    }
+    let (value, bias) = if value.abs() < f64::MIN_POSITIVE {
+        (value * 2f64.powi(64), -64)
+    } else {
+        (value, 0)
+    };
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32 - 1022;
+    let mantissa = f64::from_bits((bits & !(0x7ff << 52)) | (1022 << 52));
+    (mantissa, exponent + bias)
+}
+
+fn next_after(from: f64, toward: f64) -> f64 {
+    if from.is_nan() || toward.is_nan() {
+        return f64::NAN;
+    }
+    if from == toward {
+        return toward;
+    }
+    if from == 0.0 {
+        return f64::from_bits(1).copysign(toward);
+    }
+    let bits = from.to_bits();
+    let away_from_zero = (toward > from) == (from > 0.0);
+    f64::from_bits(if away_from_zero { bits + 1 } else { bits - 1 })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -548,6 +826,25 @@ enum FormatOperator {
     Sh,
     Base64,
     Base64d,
+}
+
+impl FormatOperator {
+    /// The operator for `@name`.
+    fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "json" => Self::Json,
+            "text" => Self::Text,
+            "csv" => Self::Csv,
+            "tsv" => Self::Tsv,
+            "html" => Self::Html,
+            "uri" => Self::Uri,
+            "urid" => Self::Urid,
+            "sh" => Self::Sh,
+            "base64" => Self::Base64,
+            "base64d" => Self::Base64d,
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -638,44 +935,148 @@ pub struct ValueStream {
     values: Vec<Value>,
 }
 
-#[derive(Debug)]
-pub(crate) struct PartialValueStream {
-    pub(crate) values: Vec<Value>,
-    pub(crate) error: AqError,
+/// An input value paired with the file it was read from.
+pub type SourcedInput = (Value, Option<String>);
+
+type InputIterator = Box<dyn Iterator<Item = Result<SourcedInput, AqError>>>;
+
+/// Supplies `input`/`inputs`, parsing each value only when it is requested.
+#[derive(Clone)]
+struct InputSource(Rc<RefCell<InputIterator>>);
+
+impl Default for InputSource {
+    fn default() -> Self {
+        Self(Rc::new(RefCell::new(Box::new(std::iter::empty()))))
+    }
 }
 
+impl std::fmt::Debug for InputSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("InputSource")
+    }
+}
 type RegexCacheKey = (String, String);
-type RegexCacheEntry = (Regex, RegexBehavior);
+/// Shared rather than cloned: cloning a regex gives it a fresh, empty search
+/// cache, which would make every match rebuild its DFA states.
+type RegexCacheEntry = (Rc<CompiledRegex>, RegexBehavior);
+type RegexCaptures<'t> = fancy_regex::Captures<'t, str>;
 
 #[derive(Debug, Clone, Default)]
 pub struct EvaluationContext {
-    remaining_inputs: Rc<RefCell<VecDeque<Value>>>,
+    remaining_inputs: InputSource,
     functions: Rc<FunctionScope>,
     constant_query_cache: Rc<RefCell<BTreeMap<String, Vec<Value>>>>,
     constant_path_cache: Rc<RefCell<BTreeMap<String, Option<Vec<PathComponent>>>>>,
     regex_cache: Rc<RefCell<BTreeMap<RegexCacheKey, RegexCacheEntry>>>,
+    stack_base: Rc<Cell<usize>>,
+    current_filename: Rc<RefCell<Option<String>>>,
+}
+
+/// Clears the recorded stack base when the outermost evaluation returns.
+struct StackBaseGuard(Option<Rc<Cell<usize>>>);
+
+impl Drop for StackBaseGuard {
+    fn drop(&mut self) {
+        if let Some(base) = &self.0 {
+            base.set(0);
+        }
+    }
+}
+
+/// Approximate address of the top of the native stack.
+fn stack_address() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
+/// Fails once more than `STACK_BUDGET` bytes of stack are in use above `base`,
+/// so runaway recursion is reported instead of aborting the process.
+fn ensure_stack_headroom(base: usize) -> Result<(), AqError> {
+    if base != 0 && base.saturating_sub(stack_address()) > STACK_BUDGET {
+        return Err(AqError::Query(
+            "query recursion is too deep (stack limit reached)".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default)]
 struct Bindings {
-    values: IndexMap<String, Value>,
+    values: Vars,
     functions: Rc<FunctionScope>,
 }
 
-#[derive(Debug, Clone)]
-struct EvalFrame {
+/// The variables in scope, as a persistent list: binding a variable or
+/// capturing the scope for a closure copies a pointer, not every variable.
+#[derive(Debug, Clone, Default)]
+struct Vars(Option<Rc<VarNode>>);
+
+#[derive(Debug)]
+struct VarNode {
+    name: String,
     value: Value,
-    bindings: Bindings,
+    parent: Vars,
 }
 
-enum LabelFlow<T> {
-    Continue(T),
-    Break(T),
+impl Vars {
+    fn from_map(values: &ObjectMap) -> Self {
+        let mut vars = Vars::default();
+        for (name, value) in values {
+            vars.insert(name.clone(), value.clone());
+        }
+        vars
+    }
+
+    fn get(&self, name: &str) -> Option<&Value> {
+        let mut node = self.0.as_deref();
+        while let Some(current) = node {
+            if current.name == name {
+                return Some(&current.value);
+            }
+            node = current.parent.0.as_deref();
+        }
+        None
+    }
+
+    fn insert(&mut self, name: String, value: Value) {
+        let parent = std::mem::take(self);
+        self.0 = Some(Rc::new(VarNode {
+            name,
+            value,
+            parent,
+        }));
+    }
+
+    /// `top`'s variables layered over `self`'s, shadowing them.
+    fn layered(&self, top: &Vars) -> Vars {
+        if self.0.is_none() {
+            return top.clone();
+        }
+        let mut nodes = Vec::new();
+        let mut node = top.0.as_deref();
+        while let Some(current) = node {
+            nodes.push(current);
+            node = current.parent.0.as_deref();
+        }
+        let mut vars = self.clone();
+        for node in nodes.into_iter().rev() {
+            vars.insert(node.name.clone(), node.value.clone());
+        }
+        vars
+    }
 }
 
-struct PartialEvaluation<T> {
-    partial: T,
-    error: AqError,
+impl Drop for VarNode {
+    /// Unlinks the chain iteratively so a long list cannot overflow the stack.
+    fn drop(&mut self) {
+        let mut next = self.parent.0.take();
+        while let Some(node) = next {
+            match Rc::try_unwrap(node) {
+                Ok(mut node) => next = node.parent.0.take(),
+                Err(_) => break,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -737,37 +1138,61 @@ impl EvaluationContext {
         Self::default()
     }
 
-    pub fn from_remaining_inputs(values: Vec<Value>) -> Self {
+    /// Builds a context whose `input`/`inputs` read from `inputs`.
+    pub fn with_inputs(
+        inputs: impl Iterator<Item = Result<SourcedInput, AqError>> + 'static,
+    ) -> Self {
         Self {
-            remaining_inputs: Rc::new(RefCell::new(VecDeque::from(values))),
+            remaining_inputs: InputSource(Rc::new(RefCell::new(Box::new(inputs)))),
             functions: Rc::new(FunctionScope::default()),
             constant_query_cache: Rc::new(RefCell::new(BTreeMap::new())),
             constant_path_cache: Rc::new(RefCell::new(BTreeMap::new())),
             regex_cache: Rc::new(RefCell::new(BTreeMap::new())),
+            stack_base: Rc::new(Cell::new(0)),
+            current_filename: Rc::default(),
         }
     }
 
-    #[cfg(test)]
-    pub fn remaining_inputs_len(&self) -> usize {
-        self.remaining_inputs.borrow().len()
-    }
-
-    pub fn pop_next_input(&self) -> Option<Value> {
-        self.remaining_inputs.borrow_mut().pop_front()
-    }
-
-    fn drain_inputs(&self) -> Vec<Value> {
-        self.remaining_inputs.borrow_mut().drain(..).collect()
+    /// Takes the next input and records its source file for `input_filename`.
+    pub fn pop_next_input(&self) -> Result<Option<Value>, AqError> {
+        let next = self.remaining_inputs.0.borrow_mut().next();
+        let Some((value, filename)) = next.transpose()? else {
+            return Ok(None);
+        };
+        *self.current_filename.borrow_mut() = filename;
+        Ok(Some(value))
     }
 
     fn with_functions(&self, functions: Rc<FunctionScope>) -> Self {
         Self {
-            remaining_inputs: Rc::clone(&self.remaining_inputs),
+            remaining_inputs: self.remaining_inputs.clone(),
             functions,
             constant_query_cache: Rc::clone(&self.constant_query_cache),
             constant_path_cache: Rc::clone(&self.constant_path_cache),
             regex_cache: Rc::clone(&self.regex_cache),
+            stack_base: Rc::clone(&self.stack_base),
+            current_filename: Rc::clone(&self.current_filename),
         }
+    }
+
+    fn current_input_filename(&self) -> Value {
+        self.current_filename
+            .borrow()
+            .clone()
+            .map_or(Value::Null, Value::String)
+    }
+
+    /// Records where the outermost evaluation started on the native stack.
+    fn enter_evaluation(&self) -> StackBaseGuard {
+        if self.stack_base.get() != 0 {
+            return StackBaseGuard(None);
+        }
+        self.stack_base.set(stack_address());
+        StackBaseGuard(Some(Rc::clone(&self.stack_base)))
+    }
+
+    fn ensure_stack_headroom(&self) -> Result<(), AqError> {
+        ensure_stack_headroom(self.stack_base.get())
     }
 
     fn constant_query_values(&self, key: &str) -> Option<Vec<Value>> {
@@ -786,19 +1211,14 @@ impl EvaluationContext {
         self.constant_path_cache.borrow_mut().insert(key, path);
     }
 
-    fn compiled_regex(&self, pattern: &str, flags: &str) -> Option<(Regex, RegexBehavior)> {
+    fn compiled_regex(&self, pattern: &str, flags: &str) -> Option<RegexCacheEntry> {
         self.regex_cache
             .borrow()
             .get(&(pattern.to_string(), flags.to_string()))
             .cloned()
     }
 
-    fn cache_compiled_regex(
-        &self,
-        pattern: String,
-        flags: String,
-        compiled: (Regex, RegexBehavior),
-    ) {
+    fn cache_compiled_regex(&self, pattern: String, flags: String, compiled: RegexCacheEntry) {
         self.regex_cache
             .borrow_mut()
             .insert((pattern, flags), compiled);
@@ -806,7 +1226,7 @@ impl EvaluationContext {
 }
 
 impl Bindings {
-    fn with_values(values: IndexMap<String, Value>, functions: Rc<FunctionScope>) -> Self {
+    fn with_values(values: Vars, functions: Rc<FunctionScope>) -> Self {
         Self { values, functions }
     }
 
@@ -821,22 +1241,40 @@ impl Bindings {
 
 impl FunctionScope {
     fn lookup(&self, name: &str, arity: usize) -> Option<&FunctionBinding> {
-        let key = FunctionKey {
-            name: name.to_string(),
-            arity,
-        };
-        if let Some(binding) = self.bindings.get(&key) {
-            return Some(binding);
+        let key = FunctionKeyRef { name, arity };
+        let mut scope = self;
+        loop {
+            if let Some(binding) = scope.bindings.get(&key) {
+                return Some(binding);
+            }
+            scope = scope.parent.as_deref()?;
         }
-        self.parent
-            .as_ref()
-            .and_then(|parent| parent.lookup(name, arity))
+    }
+}
+
+/// A borrowed `FunctionKey`, so lookups need not allocate the name. It hashes
+/// exactly like `FunctionKey`.
+struct FunctionKeyRef<'a> {
+    name: &'a str,
+    arity: usize,
+}
+
+impl Hash for FunctionKeyRef<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.name.hash(state);
+        self.arity.hash(state);
+    }
+}
+
+impl indexmap::Equivalent<FunctionKey> for FunctionKeyRef<'_> {
+    fn equivalent(&self, key: &FunctionKey) -> bool {
+        self.name == key.name && self.arity == key.arity
     }
 }
 
 fn bind_query_functions(
     defs: &[FunctionDef],
-    values: &IndexMap<String, Value>,
+    values: &Vars,
     parent: Rc<FunctionScope>,
 ) -> Rc<FunctionScope> {
     let mut scope = parent;
@@ -845,11 +1283,10 @@ fn bind_query_functions(
         let arity = def.params.len();
         let params = def.params.clone();
         let body = def.body.clone();
-        let mut captured_values = def.captured_values.clone();
-        captured_values.extend(values.clone());
+        let captured_values = Vars::from_map(&def.captured_values).layered(values);
         let parent = Rc::clone(&scope);
         scope = Rc::new_cyclic(|self_scope| {
-            let mut functions = IndexMap::new();
+            let mut functions = IndexMap::default();
             functions.insert(
                 FunctionKey { name, arity },
                 FunctionBinding::User {
@@ -873,6 +1310,7 @@ struct QueryScope {
     context: EvaluationContext,
 }
 
+#[inline(never)]
 fn prepare_query_scope(
     query: &Query,
     bindings: &Bindings,
@@ -882,13 +1320,7 @@ fn prepare_query_scope(
         return None;
     }
 
-    let local_values = if query.imported_values.is_empty() {
-        bindings.values.clone()
-    } else {
-        let mut local_values = query.imported_values.clone();
-        local_values.extend(bindings.values.clone());
-        local_values
-    };
+    let local_values = Vars::from_map(&query.imported_values).layered(&bindings.values);
 
     let functions = if query.functions.is_empty() {
         Rc::clone(&bindings.functions)
@@ -1075,12 +1507,10 @@ fn load_data_module_value(
         })?;
         values.push(Value::from_json(json)?);
     }
-    Ok(Value::Array(values))
+    Ok(Value::array(values))
 }
 
-fn metadata_search_path(
-    metadata: Option<&IndexMap<String, Value>>,
-) -> Result<Option<String>, AqError> {
+fn metadata_search_path(metadata: Option<&ObjectMap>) -> Result<Option<String>, AqError> {
     let Some(metadata) = metadata else {
         return Ok(None);
     };
@@ -1128,9 +1558,13 @@ fn namespace_module_functions(functions: Vec<FunctionDef>, namespace: &str) -> V
                 name: rename_map
                     .get(&key)
                     .cloned()
-                    .expect("module rename map should contain function"),
+                    .unwrap_or_else(|| def.name.clone()),
                 params: def.params,
-                body: rename_query_function_calls(def.body, &rename_map, &shadowed),
+                body: Rc::new(rename_query_function_calls(
+                    Rc::unwrap_or_clone(def.body),
+                    &rename_map,
+                    &shadowed,
+                )),
                 captured_values: def.captured_values,
             }
         })
@@ -1170,7 +1604,11 @@ fn rename_query_function_calls(
             FunctionDef {
                 name: def.name,
                 params: def.params,
-                body: rename_query_function_calls(def.body, rename_map, &function_shadowed),
+                body: Rc::new(rename_query_function_calls(
+                    Rc::unwrap_or_clone(def.body),
+                    rename_map,
+                    &function_shadowed,
+                )),
                 captured_values: def.captured_values,
             }
         })
@@ -1212,9 +1650,10 @@ fn rename_expr_function_calls(
     match expr {
         Expr::FunctionCall { name, args } => {
             let args = args
-                .into_iter()
+                .iter()
+                .cloned()
                 .map(|query| rename_query_function_calls(query, rename_map, shadowed))
-                .collect::<Vec<_>>();
+                .collect::<Rc<[Query]>>();
             let key = FunctionKey {
                 name: name.clone(),
                 arity: args.len(),
@@ -1451,6 +1890,12 @@ fn rename_builtin_function_calls(
     match builtin {
         BuiltinExpr::Input
         | BuiltinExpr::Inputs
+        | BuiltinExpr::Math(_)
+        | BuiltinExpr::Stderr
+        | BuiltinExpr::Halt
+        | BuiltinExpr::LocalTime
+        | BuiltinExpr::InputFilename
+        | BuiltinExpr::InputLineNumber
         | BuiltinExpr::ModuleMeta(_)
         | BuiltinExpr::Length
         | BuiltinExpr::Utf8ByteLength
@@ -1624,6 +2069,29 @@ fn rename_builtin_function_calls(
             base: rename_query_box(*base, rename_map, shadowed),
             exponent: rename_query_box(*exponent, rename_map, shadowed),
         },
+        BuiltinExpr::Math2 {
+            function,
+            left,
+            right,
+        } => BuiltinExpr::Math2 {
+            function,
+            left: rename_query_box(*left, rename_map, shadowed),
+            right: rename_query_box(*right, rename_map, shadowed),
+        },
+        BuiltinExpr::Fma(args) => {
+            let [x, y, z] = *args;
+            BuiltinExpr::Fma(Box::new([
+                rename_query_function_calls(x, rename_map, shadowed),
+                rename_query_function_calls(y, rename_map, shadowed),
+                rename_query_function_calls(z, rename_map, shadowed),
+            ]))
+        }
+        BuiltinExpr::FormatNamed(expr) => {
+            BuiltinExpr::FormatNamed(rename_expr_box(*expr, rename_map, shadowed))
+        }
+        BuiltinExpr::HaltError(expr) => {
+            BuiltinExpr::HaltError(rename_optional_expr_box(expr, rename_map, shadowed))
+        }
         BuiltinExpr::Test { regex, flags } => BuiltinExpr::Test {
             regex: rename_query_box(*regex, rename_map, shadowed),
             flags: rename_optional_query_box(flags, rename_map, shadowed),
@@ -1783,6 +2251,9 @@ fn rename_builtin_function_calls(
         BuiltinExpr::Indices(expr) => {
             BuiltinExpr::Indices(rename_expr_box(*expr, rename_map, shadowed))
         }
+        BuiltinExpr::StrIndices(expr) => {
+            BuiltinExpr::StrIndices(rename_expr_box(*expr, rename_map, shadowed))
+        }
         BuiltinExpr::IndexInput(query) => {
             BuiltinExpr::IndexInput(rename_query_box(*query, rename_map, shadowed))
         }
@@ -1818,16 +2289,21 @@ pub fn parse_with_options(expression: &str, options: &ParseOptions) -> Result<Qu
 }
 
 pub fn validate_streaming_query(query: &Query) -> Result<(), AqError> {
-    if let Some(builtin) = query_stream_builtin_use(query) {
+    if let Some(builtin) = query_builtin_use(query, BuiltinUseFilter::Inputs) {
         return Err(AqError::message(format!(
-            "--stream does not support queries that use `{builtin}` because stream mode already processes one record at a time; rerun without --stream"
+            "--line-stream does not support queries that use `{builtin}` because stream mode already processes one record at a time; rerun without --line-stream"
         )));
     }
     Ok(())
 }
 
 pub fn evaluate(query: &Query, input: &Value) -> Result<ValueStream, AqError> {
-    evaluate_with_bindings_and_context(query, input, &IndexMap::new(), &EvaluationContext::empty())
+    evaluate_with_bindings_and_context(
+        query,
+        input,
+        &IndexMap::default(),
+        &EvaluationContext::empty(),
+    )
 }
 
 #[cfg(test)]
@@ -1836,35 +2312,62 @@ pub fn evaluate_with_context(
     input: &Value,
     context: &EvaluationContext,
 ) -> Result<ValueStream, AqError> {
-    evaluate_with_bindings_and_context(query, input, &IndexMap::new(), context)
+    evaluate_with_bindings_and_context(query, input, &IndexMap::default(), context)
 }
 
 pub fn evaluate_with_bindings_and_context(
     query: &Query,
     input: &Value,
-    bindings: &IndexMap<String, Value>,
+    bindings: &ObjectMap,
     context: &EvaluationContext,
 ) -> Result<ValueStream, AqError> {
-    let bindings = Bindings::with_values(bindings.clone(), Rc::clone(&context.functions));
-    let values = evaluate_query_values(query, input, &bindings, context)
-        .map_err(finalize_top_level_error)?;
+    let _stack = context.enter_evaluation();
+    let bindings = Bindings::with_values(Vars::from_map(bindings), Rc::clone(&context.functions));
+    let values =
+        evaluate_query(query, input, &bindings, context).map_err(finalize_top_level_error)?;
     Ok(ValueStream::new(values))
 }
 
-pub(crate) fn evaluate_with_bindings_and_context_preserving_partial(
+/// Why `evaluate_with_bindings_and_context_streaming` stopped early.
+#[derive(Debug)]
+pub enum StreamFailure {
+    /// The query raised an error; like jq, the caller can go on to the next input.
+    Query(AqError),
+    /// `emit` failed, for example writing to stdout.
+    Output(AqError),
+}
+
+/// Runs `query` against `input`, handing each result to `emit` as soon as it
+/// is produced. An error from `emit` stops evaluation.
+pub fn evaluate_with_bindings_and_context_streaming(
     query: &Query,
-    input: &Value,
-    bindings: &IndexMap<String, Value>,
+    input: Value,
+    bindings: &ObjectMap,
     context: &EvaluationContext,
-) -> Result<ValueStream, PartialValueStream> {
-    let bindings = Bindings::with_values(bindings.clone(), Rc::clone(&context.functions));
-    match evaluate_query_preserving_partial(query, input, &bindings, context) {
-        Ok(frames) => Ok(ValueStream::new(frames_to_values(frames))),
-        Err(PartialEvaluation { partial, error }) => Err(PartialValueStream {
-            values: frames_to_values(partial),
-            error: finalize_top_level_error(error),
-        }),
+    emit: &mut dyn FnMut(Value) -> Result<(), AqError>,
+) -> Result<(), StreamFailure> {
+    let _stack = context.enter_evaluation();
+    let bindings = Bindings::with_values(Vars::from_map(bindings), Rc::clone(&context.functions));
+    let mut downstream = None;
+    let result = stream_query_owned(
+        query,
+        input,
+        &bindings,
+        context,
+        &mut |value| match emit(value) {
+            Ok(()) => Ok(Flow::Continue),
+            Err(error) => {
+                downstream = Some(error);
+                Ok(Flow::Stop)
+            }
+        },
+    );
+    if let Some(error) = downstream {
+        return Err(StreamFailure::Output(error));
     }
+    result
+        .map(|_| ())
+        .map_err(|error| StreamFailure::Query(finalize_top_level_error(error)))
 }
 
 fn finalize_top_level_error(error: AqError) -> AqError {
@@ -1895,37 +2398,52 @@ fn bump_column_in_error_message(message: &str, delta: usize) -> String {
     )
 }
 
-fn query_stream_builtin_use(query: &Query) -> Option<&'static str> {
+/// Which builtins `query_builtin_use` looks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinUseFilter {
+    /// `input` and `inputs`, which read past the current input.
+    Inputs,
+    /// Those, plus `debug`, which writes to stderr as it evaluates.
+    InputsOrStderr,
+}
+
+/// Whether each input can be evaluated independently of the others, on any
+/// thread: the query reads no further inputs and writes nothing to stderr.
+pub fn query_is_per_input(query: &Query) -> bool {
+    query_builtin_use(query, BuiltinUseFilter::InputsOrStderr).is_none()
+}
+
+fn query_builtin_use(query: &Query, find: BuiltinUseFilter) -> Option<&'static str> {
     for function in &query.functions {
-        if let Some(builtin) = query_stream_builtin_use(&function.body) {
+        if let Some(builtin) = query_builtin_use(&function.body, find) {
             return Some(builtin);
         }
     }
     for pipeline in &query.outputs {
-        if let Some(builtin) = pipeline_stream_builtin_use(pipeline) {
+        if let Some(builtin) = pipeline_builtin_use(pipeline, find) {
             return Some(builtin);
         }
     }
     None
 }
 
-fn pipeline_stream_builtin_use(pipeline: &Pipeline) -> Option<&'static str> {
+fn pipeline_builtin_use(pipeline: &Pipeline, find: BuiltinUseFilter) -> Option<&'static str> {
     for stage in &pipeline.stages {
-        if let Some(builtin) = expr_stream_builtin_use(stage) {
+        if let Some(builtin) = expr_builtin_use(stage, find) {
             return Some(builtin);
         }
     }
     None
 }
 
-fn expr_stream_builtin_use(expr: &Expr) -> Option<&'static str> {
+fn expr_builtin_use(expr: &Expr, find: BuiltinUseFilter) -> Option<&'static str> {
     match expr {
-        Expr::Path(path) => path_stream_builtin_use(path),
+        Expr::Path(path) => path_builtin_use(path, find),
         Expr::Literal(_) | Expr::Variable(_) => None,
         Expr::FormatString { parts, .. } => {
             for part in parts {
                 if let FormatStringPart::Query(query) = part {
-                    if let Some(builtin) = query_stream_builtin_use(query) {
+                    if let Some(builtin) = query_builtin_use(query, find) {
                         return Some(builtin);
                     }
                 }
@@ -1933,19 +2451,19 @@ fn expr_stream_builtin_use(expr: &Expr) -> Option<&'static str> {
             None
         }
         Expr::FunctionCall { args, .. } => {
-            for arg in args {
-                if let Some(builtin) = query_stream_builtin_use(arg) {
+            for arg in args.iter() {
+                if let Some(builtin) = query_builtin_use(arg, find) {
                     return Some(builtin);
                 }
             }
             None
         }
         Expr::Access { base, segments } => {
-            expr_stream_builtin_use(base).or_else(|| segments_stream_builtin_use(segments))
+            expr_builtin_use(base, find).or_else(|| segments_builtin_use(segments, find))
         }
         Expr::Array(values) => {
             for value in values {
-                if let Some(builtin) = expr_stream_builtin_use(value) {
+                if let Some(builtin) = expr_builtin_use(value, find) {
                     return Some(builtin);
                 }
             }
@@ -1954,77 +2472,77 @@ fn expr_stream_builtin_use(expr: &Expr) -> Option<&'static str> {
         Expr::Object(entries) => {
             for (key, value) in entries {
                 if let ObjectKey::Dynamic(key) = key {
-                    if let Some(builtin) = expr_stream_builtin_use(key) {
+                    if let Some(builtin) = expr_builtin_use(key, find) {
                         return Some(builtin);
                     }
                 }
-                if let Some(builtin) = expr_stream_builtin_use(value) {
+                if let Some(builtin) = expr_builtin_use(value, find) {
                     return Some(builtin);
                 }
             }
             None
         }
-        Expr::Builtin(builtin) => builtin_stream_builtin_use(builtin),
-        Expr::Subquery(query) => query_stream_builtin_use(query),
+        Expr::Builtin(builtin) => builtin_builtin_use(builtin, find),
+        Expr::Subquery(query) => query_builtin_use(query, find),
         Expr::Bind { expr, .. } | Expr::BindingAlt { expr, .. } | Expr::Unary { expr, .. } => {
-            expr_stream_builtin_use(expr)
+            expr_builtin_use(expr, find)
         }
         Expr::Reduce {
             source,
             init,
             update,
             ..
-        } => query_stream_builtin_use(source)
-            .or_else(|| query_stream_builtin_use(init))
-            .or_else(|| query_stream_builtin_use(update)),
+        } => query_builtin_use(source, find)
+            .or_else(|| query_builtin_use(init, find))
+            .or_else(|| query_builtin_use(update, find)),
         Expr::ForEach {
             source,
             init,
             update,
             extract,
             ..
-        } => query_stream_builtin_use(source)
-            .or_else(|| query_stream_builtin_use(init))
-            .or_else(|| query_stream_builtin_use(update))
-            .or_else(|| query_stream_builtin_use(extract)),
+        } => query_builtin_use(source, find)
+            .or_else(|| query_builtin_use(init, find))
+            .or_else(|| query_builtin_use(update, find))
+            .or_else(|| query_builtin_use(extract, find)),
         Expr::If {
             branches,
             else_branch,
         } => {
             for (condition, branch) in branches {
-                if let Some(builtin) = query_stream_builtin_use(condition) {
+                if let Some(builtin) = query_builtin_use(condition, find) {
                     return Some(builtin);
                 }
-                if let Some(builtin) = query_stream_builtin_use(branch) {
+                if let Some(builtin) = query_builtin_use(branch, find) {
                     return Some(builtin);
                 }
             }
-            query_stream_builtin_use(else_branch)
+            query_builtin_use(else_branch, find)
         }
-        Expr::Try { body, catch } => expr_stream_builtin_use(body).or_else(|| {
+        Expr::Try { body, catch } => expr_builtin_use(body, find).or_else(|| {
             catch
                 .as_ref()
-                .and_then(|catch| expr_stream_builtin_use(catch.as_ref()))
+                .and_then(|catch| expr_builtin_use(catch.as_ref(), find))
         }),
-        Expr::Label { body, .. } => query_stream_builtin_use(body),
+        Expr::Label { body, .. } => query_builtin_use(body, find),
         Expr::Break(_) => None,
         Expr::Assign { path, value, .. } => {
-            query_stream_builtin_use(path).or_else(|| expr_stream_builtin_use(value))
+            query_builtin_use(path, find).or_else(|| expr_builtin_use(value, find))
         }
         Expr::Binary { left, right, .. } => {
-            expr_stream_builtin_use(left).or_else(|| expr_stream_builtin_use(right))
+            expr_builtin_use(left, find).or_else(|| expr_builtin_use(right, find))
         }
     }
 }
 
-fn path_stream_builtin_use(path: &PathExpr) -> Option<&'static str> {
-    segments_stream_builtin_use(&path.segments)
+fn path_builtin_use(path: &PathExpr, find: BuiltinUseFilter) -> Option<&'static str> {
+    segments_builtin_use(&path.segments, find)
 }
 
-fn segments_stream_builtin_use(segments: &[Segment]) -> Option<&'static str> {
+fn segments_builtin_use(segments: &[Segment], find: BuiltinUseFilter) -> Option<&'static str> {
     for segment in segments {
         if let Segment::Lookup { expr, .. } = segment {
-            if let Some(builtin) = expr_stream_builtin_use(expr) {
+            if let Some(builtin) = expr_builtin_use(expr, find) {
                 return Some(builtin);
             }
         }
@@ -2032,14 +2550,21 @@ fn segments_stream_builtin_use(segments: &[Segment]) -> Option<&'static str> {
     None
 }
 
-fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
+fn builtin_builtin_use(builtin: &BuiltinExpr, find: BuiltinUseFilter) -> Option<&'static str> {
     match builtin {
         BuiltinExpr::Input => Some("input"),
         BuiltinExpr::Inputs => Some("inputs"),
         BuiltinExpr::ModuleMeta(_) => None,
+        BuiltinExpr::Debug(_) if find == BuiltinUseFilter::InputsOrStderr => Some("debug"),
+        BuiltinExpr::Stderr if find == BuiltinUseFilter::InputsOrStderr => Some("stderr"),
+        BuiltinExpr::Fma(args) => args.iter().find_map(|query| query_builtin_use(query, find)),
+        BuiltinExpr::FormatNamed(expr) => expr_builtin_use(expr, find),
+        BuiltinExpr::HaltError(expr) => expr
+            .as_ref()
+            .and_then(|expr| expr_builtin_use(expr.as_ref(), find)),
         BuiltinExpr::Debug(expr) | BuiltinExpr::Error(expr) => expr
             .as_ref()
-            .and_then(|expr| expr_stream_builtin_use(expr.as_ref())),
+            .and_then(|expr| expr_builtin_use(expr.as_ref(), find)),
         BuiltinExpr::Select(expr)
         | BuiltinExpr::Percentile(expr)
         | BuiltinExpr::Histogram(expr)
@@ -2067,41 +2592,42 @@ fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
         | BuiltinExpr::MinBy(expr)
         | BuiltinExpr::MaxBy(expr)
         | BuiltinExpr::Indices(expr)
+        | BuiltinExpr::StrIndices(expr)
         | BuiltinExpr::Index(expr)
         | BuiltinExpr::Rindex(expr)
         | BuiltinExpr::TrimStr(expr)
         | BuiltinExpr::LtrimStr(expr)
-        | BuiltinExpr::RtrimStr(expr) => expr_stream_builtin_use(expr),
+        | BuiltinExpr::RtrimStr(expr) => expr_builtin_use(expr, find),
         BuiltinExpr::InQuery(query) | BuiltinExpr::IndexInput(query) => {
-            query_stream_builtin_use(query)
+            query_builtin_use(query, find)
         }
         BuiltinExpr::Split { pattern, flags } | BuiltinExpr::Splits { pattern, flags } => {
-            query_stream_builtin_use(pattern).or_else(|| {
+            query_builtin_use(pattern, find).or_else(|| {
                 flags
                     .as_ref()
-                    .and_then(|flags| query_stream_builtin_use(flags.as_ref()))
+                    .and_then(|flags| query_builtin_use(flags.as_ref(), find))
             })
         }
         BuiltinExpr::InSource { source, stream } => {
-            query_stream_builtin_use(source).or_else(|| query_stream_builtin_use(stream))
+            query_builtin_use(source, find).or_else(|| query_builtin_use(stream, find))
         }
         BuiltinExpr::JoinInput { index, key } => {
-            query_stream_builtin_use(index).or_else(|| query_stream_builtin_use(key))
+            query_builtin_use(index, find).or_else(|| query_builtin_use(key, find))
         }
         BuiltinExpr::JoinStream {
             index,
             source,
             key,
             join,
-        } => query_stream_builtin_use(index)
-            .or_else(|| query_stream_builtin_use(source))
-            .or_else(|| query_stream_builtin_use(key))
+        } => query_builtin_use(index, find)
+            .or_else(|| query_builtin_use(source, find))
+            .or_else(|| query_builtin_use(key, find))
             .or_else(|| {
                 join.as_ref()
-                    .and_then(|join| query_stream_builtin_use(join.as_ref()))
+                    .and_then(|join| query_builtin_use(join.as_ref(), find))
             }),
         BuiltinExpr::IndexStream { source, key } => {
-            query_stream_builtin_use(source).or_else(|| query_stream_builtin_use(key))
+            query_builtin_use(source, find).or_else(|| query_builtin_use(key, find))
         }
         BuiltinExpr::Del(query)
         | BuiltinExpr::FirstQuery(query)
@@ -2112,16 +2638,16 @@ fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
         | BuiltinExpr::DelPaths(query)
         | BuiltinExpr::TruncateStream(query)
         | BuiltinExpr::FromStream(query)
-        | BuiltinExpr::Path(query) => query_stream_builtin_use(query),
+        | BuiltinExpr::Path(query) => query_builtin_use(query, find),
         BuiltinExpr::Limit { count, expr }
         | BuiltinExpr::SkipQuery { count, expr }
         | BuiltinExpr::Nth {
             indexes: count,
             expr,
-        } => query_stream_builtin_use(count).or_else(|| query_stream_builtin_use(expr)),
+        } => query_builtin_use(count, find).or_else(|| query_builtin_use(expr, find)),
         BuiltinExpr::Range(queries) => {
             for query in queries {
-                if let Some(builtin) = query_stream_builtin_use(query) {
+                if let Some(builtin) = query_builtin_use(query, find) {
                     return Some(builtin);
                 }
             }
@@ -2129,29 +2655,29 @@ fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
         }
         BuiltinExpr::Combinations(expr) => expr
             .as_ref()
-            .and_then(|expr| expr_stream_builtin_use(expr.as_ref())),
+            .and_then(|expr| expr_builtin_use(expr.as_ref(), find)),
         BuiltinExpr::Any(query) | BuiltinExpr::All(query) => query
             .as_ref()
-            .and_then(|query| query_stream_builtin_use(query.as_ref())),
+            .and_then(|query| query_builtin_use(query.as_ref(), find)),
         BuiltinExpr::AnyFrom { source, predicate } | BuiltinExpr::AllFrom { source, predicate } => {
-            query_stream_builtin_use(source).or_else(|| query_stream_builtin_use(predicate))
+            query_builtin_use(source, find).or_else(|| query_builtin_use(predicate, find))
         }
         BuiltinExpr::Recurse { query, condition } => query
             .as_ref()
-            .and_then(|query| query_stream_builtin_use(query.as_ref()))
+            .and_then(|query| query_builtin_use(query.as_ref(), find))
             .or_else(|| {
                 condition
                     .as_ref()
-                    .and_then(|query| query_stream_builtin_use(query.as_ref()))
+                    .and_then(|query| query_builtin_use(query.as_ref(), find))
             }),
-        BuiltinExpr::Repeat(query) => query_stream_builtin_use(query.as_ref()),
+        BuiltinExpr::Repeat(query) => query_builtin_use(query.as_ref(), find),
         BuiltinExpr::Paths(query) => query
             .as_ref()
-            .and_then(|query| query_stream_builtin_use(query.as_ref())),
+            .and_then(|query| query_builtin_use(query.as_ref(), find)),
         BuiltinExpr::ToStream => None,
-        BuiltinExpr::Merge { value, deep } => query_stream_builtin_use(value).or_else(|| {
+        BuiltinExpr::Merge { value, deep } => query_builtin_use(value, find).or_else(|| {
             deep.as_ref()
-                .and_then(|query| query_stream_builtin_use(query.as_ref()))
+                .and_then(|query| query_builtin_use(query.as_ref(), find))
         }),
         BuiltinExpr::YamlTag(query)
         | BuiltinExpr::XmlAttr(query)
@@ -2160,22 +2686,26 @@ fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
         | BuiltinExpr::SortKeys(query)
         | BuiltinExpr::DropNulls(query) => query
             .as_ref()
-            .and_then(|query| query_stream_builtin_use(query.as_ref())),
+            .and_then(|query| query_builtin_use(query.as_ref(), find)),
         BuiltinExpr::While { condition, update }
         | BuiltinExpr::Until {
             condition,
             next: update,
-        } => query_stream_builtin_use(condition).or_else(|| query_stream_builtin_use(update)),
-        BuiltinExpr::Pow { base, exponent } => {
-            query_stream_builtin_use(base).or_else(|| query_stream_builtin_use(exponent))
+        } => query_builtin_use(condition, find).or_else(|| query_builtin_use(update, find)),
+        BuiltinExpr::Pow {
+            base: left,
+            exponent: right,
+        }
+        | BuiltinExpr::Math2 { left, right, .. } => {
+            query_builtin_use(left, find).or_else(|| query_builtin_use(right, find))
         }
         BuiltinExpr::Test { regex, flags }
         | BuiltinExpr::Capture { regex, flags }
         | BuiltinExpr::Match { regex, flags }
-        | BuiltinExpr::Scan { regex, flags } => query_stream_builtin_use(regex).or_else(|| {
+        | BuiltinExpr::Scan { regex, flags } => query_builtin_use(regex, find).or_else(|| {
             flags
                 .as_ref()
-                .and_then(|flags| query_stream_builtin_use(flags.as_ref()))
+                .and_then(|flags| query_builtin_use(flags.as_ref(), find))
         }),
         BuiltinExpr::Sub {
             regex,
@@ -2186,15 +2716,15 @@ fn builtin_stream_builtin_use(builtin: &BuiltinExpr) -> Option<&'static str> {
             regex,
             replacement,
             flags,
-        } => query_stream_builtin_use(regex)
-            .or_else(|| query_stream_builtin_use(replacement))
+        } => query_builtin_use(regex, find)
+            .or_else(|| query_builtin_use(replacement, find))
             .or_else(|| {
                 flags
                     .as_ref()
-                    .and_then(|flags| query_stream_builtin_use(flags.as_ref()))
+                    .and_then(|flags| query_builtin_use(flags.as_ref(), find))
             }),
         BuiltinExpr::Rename { path, name } | BuiltinExpr::SetPath { path, value: name } => {
-            query_stream_builtin_use(path).or_else(|| query_stream_builtin_use(name))
+            query_builtin_use(path, find).or_else(|| query_builtin_use(name, find))
         }
         _ => None,
     }
@@ -2208,7 +2738,7 @@ fn query_from_expr(expr: Expr) -> Query {
             outputs: vec![Pipeline {
                 stages: vec![other],
             }],
-            imported_values: IndexMap::new(),
+            imported_values: IndexMap::default(),
             module_info: None,
         },
     }
@@ -2224,7 +2754,7 @@ fn prepend_function_param_bindings(query: Query, names: &[String]) -> Query {
         .map(|name| Expr::Bind {
             expr: Box::new(Expr::FunctionCall {
                 name: name.clone(),
-                args: Vec::new(),
+                args: Rc::from([]),
             }),
             pattern: BindingPattern::Variable(name.clone()),
         })
@@ -2265,79 +2795,62 @@ fn expr_from_single_stage_query(name: &str, query: Query) -> Result<Expr, AqErro
     })
 }
 
-fn evaluate_query(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    evaluate_query_up_to(query, input, bindings, context, usize::MAX)
+/// Whether a stream consumer wants more values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Flow {
+    Continue,
+    Stop,
 }
 
-fn evaluate_query_owned(
-    query: &Query,
-    input: Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    evaluate_query_up_to_owned(query, input, bindings, context, usize::MAX)
-}
+/// Sink that receives the outputs of a streaming evaluation one at a time.
+type Sink<'a, T> = dyn FnMut(T) -> Result<Flow, AqError> + 'a;
+type Emit<'a> = Sink<'a, Value>;
+type PathEmit<'a> = Sink<'a, PathValueFrame>;
 
-fn evaluate_query_last(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Option<EvalFrame>, AqError> {
-    let scope = prepare_query_scope(query, bindings, context);
-    let (local_bindings, local_context) = if let Some(scope) = &scope {
-        (&scope.bindings, &scope.context)
-    } else {
-        (bindings, context)
-    };
-    let mut last = None;
-    for pipeline in &query.outputs {
-        if let Some(frame) = evaluate_pipeline_last(pipeline, input, local_bindings, local_context)?
-        {
-            last = Some(frame);
+fn emit_values(values: Vec<Value>, emit: &mut Emit<'_>) -> Result<Flow, AqError> {
+    for value in values {
+        if emit(value)? == Flow::Stop {
+            return Ok(Flow::Stop);
         }
     }
-    Ok(last)
+    Ok(Flow::Continue)
 }
 
-fn evaluate_query_preserving_partial(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let scope = prepare_query_scope(query, bindings, context);
-    let (local_bindings, local_context) = if let Some(scope) = &scope {
-        (&scope.bindings, &scope.context)
-    } else {
-        (bindings, context)
-    };
+fn collect_stream(
+    run: impl FnOnce(&mut Emit<'_>) -> Result<Flow, AqError>,
+) -> Result<Vec<Value>, AqError> {
     let mut out = Vec::new();
-    for pipeline in &query.outputs {
-        match evaluate_pipeline_preserving_partial(pipeline, input, local_bindings, local_context) {
-            Ok(frames) => out.extend(frames),
-            Err(PartialEvaluation { partial, error }) => {
-                out.extend(partial);
-                return Err(PartialEvaluation {
-                    partial: out,
-                    error,
-                });
-            }
-        }
-    }
+    run(&mut |value| {
+        out.push(value);
+        Ok(Flow::Continue)
+    })?;
     Ok(out)
 }
 
-fn frames_to_values(frames: Vec<EvalFrame>) -> Vec<Value> {
-    frames.into_iter().map(|frame| frame.value).collect()
+/// Runs `body` with a sink that forwards to `emit`, keeping errors raised by
+/// `emit` itself (downstream of the construct) apart from errors raised by
+/// `body`. The outer `Err` is a downstream error that must propagate untouched;
+/// the inner result is what `body` produced, for `try`, `label` and `?//` to
+/// inspect.
+fn stream_guarded<T>(
+    emit: &mut Sink<'_, T>,
+    body: impl FnOnce(&mut Sink<'_, T>) -> Result<Flow, AqError>,
+) -> Result<Result<Flow, AqError>, AqError> {
+    let mut downstream = None;
+    let result = body(&mut |value| match emit(value) {
+        Ok(flow) => Ok(flow),
+        Err(error) => {
+            downstream = Some(error);
+            Ok(Flow::Stop)
+        }
+    });
+    match downstream {
+        Some(error) => Err(error),
+        None => Ok(result),
+    }
 }
 
-fn evaluate_query_values(
+fn evaluate_query(
     query: &Query,
     input: &Value,
     bindings: &Bindings,
@@ -2346,521 +2859,16 @@ fn evaluate_query_values(
     if let Some(stage) = direct_stage_expr(query) {
         return evaluate_expr(stage, input, bindings, context);
     }
-
-    if query.functions.is_empty()
-        && query.imported_values.is_empty()
-        && query.outputs.len() == 1
-        && pipeline_has_no_binding_stages(&query.outputs[0])
-    {
-        return evaluate_plain_stages_values(
-            &query.outputs[0].stages,
-            vec![input.clone()],
-            bindings,
-            context,
-        );
-    }
-
-    Ok(frames_to_values(evaluate_query(
-        query, input, bindings, context,
-    )?))
+    collect_stream(|emit| stream_query(query, input, bindings, context, emit))
 }
 
-fn pipeline_has_no_binding_stages(pipeline: &Pipeline) -> bool {
-    pipeline
-        .stages
-        .iter()
-        .all(|expr| !matches!(expr, Expr::Bind { .. } | Expr::BindingAlt { .. }))
-}
-
-fn query_has_no_binding_stages(query: &Query) -> bool {
-    query.outputs.iter().all(pipeline_has_no_binding_stages)
-}
-
-fn stages_are_value_only(stages: &[Expr]) -> bool {
-    stages.iter().all(|expr| {
-        !matches!(
-            expr,
-            Expr::Bind { .. } | Expr::BindingAlt { .. } | Expr::Assign { .. }
-        )
-    })
-}
-
-fn query_has_value_only_fast_path(query: &Query) -> bool {
-    direct_stage_expr(query).is_some()
-        || (query.functions.is_empty()
-            && query.imported_values.is_empty()
-            && query_has_no_binding_stages(query))
-}
-
-fn evaluate_plain_stages_values(
-    stages: &[Expr],
-    values: Vec<Value>,
+fn evaluate_query_owned(
+    query: &Query,
+    input: Value,
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
-    if let [input] = values.as_slice() {
-        if let Some(result) = try_evaluate_literal_strptime_mktime_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_implode_explode_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_length_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_type_filter_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_string_predicate_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_split_values(stages, input, bindings) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_literal_binary_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_trimstr_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_tojson_values(stages, input) {
-            return result;
-        }
-        if let Some(result) = try_evaluate_direct_iter_utf8_byte_length_try_values(stages, input) {
-            return result;
-        }
-    }
-
-    let mut current = values;
-    for stage in stages {
-        let mut next = Vec::new();
-        for value in current {
-            next.extend(evaluate_expr(stage, &value, bindings, context)?);
-            dispose_value(value);
-        }
-        current = next;
-    }
-    Ok(current)
-}
-
-fn try_evaluate_literal_strptime_mktime_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Builtin(BuiltinExpr::StrPTime(format)), Expr::Builtin(BuiltinExpr::MkTime)] = stages
-    else {
-        return None;
-    };
-    let format = literal_time_format_argument(format.as_ref())?;
-    Some(strptime_mktime_of(input, format).map(|value| vec![value]))
-}
-
-fn try_apply_bind_value_only_stages(
-    stages: &[Expr],
-    frames: &[EvalFrame],
-    context: &EvaluationContext,
-) -> Option<Result<Vec<EvalFrame>, AqError>> {
-    let [Expr::Bind { expr, pattern }, suffix @ ..] = stages else {
-        return None;
-    };
-    if !suffix.is_empty() && !stages_are_value_only(suffix) {
-        return None;
-    }
-
-    Some(frames.iter().try_fold(Vec::new(), |mut out, frame| {
-        let bound_values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-        for bound_value in bound_values {
-            let mut bindings = frame.bindings.clone();
-            bind_pattern(pattern, &bound_value, &mut bindings, context)?;
-            if suffix.is_empty() {
-                out.push(EvalFrame {
-                    value: frame.value.clone(),
-                    bindings,
-                });
-                continue;
-            }
-            if let [stage] = suffix {
-                if let Some(value) = direct_single_value_expr_value(stage, &frame.value, &bindings)
-                {
-                    out.push(EvalFrame { value, bindings });
-                    continue;
-                }
-            }
-            let values = evaluate_plain_stages_values(
-                suffix,
-                vec![frame.value.clone()],
-                &bindings,
-                context,
-            )?;
-            out.extend(values.into_iter().map(|value| EvalFrame {
-                value,
-                bindings: bindings.clone(),
-            }));
-        }
-        Ok(out)
-    }))
-}
-
-fn try_evaluate_implode_explode_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Builtin(BuiltinExpr::Implode), Expr::Builtin(BuiltinExpr::Explode)] = stages else {
-        return None;
-    };
-
-    Some(match input.untagged() {
-        Value::Array(values) => values
-            .iter()
-            .map(|value| {
-                Ok(Value::Integer(i64::from(u32::from(imploded_char_of(
-                    value,
-                )?))))
-            })
-            .collect::<Result<Vec<_>, AqError>>(),
-        _ => Err(AqError::Query("implode input must be an array".to_string())),
-    })
-}
-
-fn try_evaluate_direct_iter_length_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(BuiltinExpr::Length)] = stages else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-
-    Some(match input.untagged() {
-        Value::Array(values) => values.iter().map(length_of).collect(),
-        Value::Object(fields) => fields.values().map(length_of).collect(),
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn try_evaluate_direct_iter_trimstr_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(BuiltinExpr::TrimStr(trim_expr))] =
-        stages
-    else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-    let trim = literal_string_expr_value(trim_expr)?;
-
-    Some(match iterate_input_values(input) {
-        Ok(values) => values
-            .into_iter()
-            .map(|value| {
-                let text = expect_string_input("trimstr", &value)?;
-                if trim.is_empty() || trim.len() > text.len() {
-                    return Ok(Value::String(text.to_string()));
-                }
-                let mut start = 0usize;
-                if text.starts_with(trim) {
-                    start = trim.len();
-                }
-                let mut end = text.len();
-                if end.saturating_sub(start) >= trim.len() && text[start..].ends_with(trim) {
-                    end = end.saturating_sub(trim.len());
-                }
-                Ok(Value::String(text[start..end].to_string()))
-            })
-            .collect(),
-        Err(error) => Err(error),
-    })
-}
-
-fn try_evaluate_direct_iter_string_predicate_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(predicate)] = stages else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-
-    let literal = match predicate {
-        BuiltinExpr::StartsWith(expr) => literal_string_expr_value(expr).map(|value| (value, true)),
-        BuiltinExpr::EndsWith(expr) => literal_string_expr_value(expr).map(|value| (value, false)),
-        _ => None,
-    }?;
-
-    Some(match input.untagged() {
-        Value::Array(values) => {
-            let mut out = Vec::with_capacity(values.len());
-            for value in values {
-                let Value::String(text) = value.untagged() else {
-                    let message = if literal.1 {
-                        "startswith() requires string inputs"
-                    } else {
-                        "endswith() requires string inputs"
-                    };
-                    return Some(Err(AqError::Query(message.to_string())));
-                };
-                out.push(Value::Bool(if literal.1 {
-                    text.starts_with(literal.0)
-                } else {
-                    text.ends_with(literal.0)
-                }));
-            }
-            Ok(out)
-        }
-        Value::Object(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for value in fields.values() {
-                let Value::String(text) = value.untagged() else {
-                    let message = if literal.1 {
-                        "startswith() requires string inputs"
-                    } else {
-                        "endswith() requires string inputs"
-                    };
-                    return Some(Err(AqError::Query(message.to_string())));
-                };
-                out.push(Value::Bool(if literal.1 {
-                    text.starts_with(literal.0)
-                } else {
-                    text.ends_with(literal.0)
-                }));
-            }
-            Ok(out)
-        }
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn try_evaluate_direct_iter_split_values(
-    stages: &[Expr],
-    input: &Value,
-    bindings: &Bindings,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(BuiltinExpr::Split {
-        pattern,
-        flags: None,
-    })] = stages
-    else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-
-    let delimiter = borrowed_single_query_string(pattern, input, bindings)?;
-
-    Some(match input.untagged() {
-        Value::Array(values) => values
-            .iter()
-            .map(|value| {
-                let text = expect_string_input("split", value)?;
-                Ok(split_literal_string_value(text, delimiter))
-            })
-            .collect(),
-        Value::Object(fields) => fields
-            .values()
-            .map(|value| {
-                let text = expect_string_input("split", value)?;
-                Ok(split_literal_string_value(text, delimiter))
-            })
-            .collect(),
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn try_evaluate_direct_iter_utf8_byte_length_try_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Try {
-        body,
-        catch: Some(catch),
-    }] = stages
-    else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-    if !matches!(body.as_ref(), Expr::Builtin(BuiltinExpr::Utf8ByteLength))
-        || !expr_is_identity_path(catch)
-    {
-        return None;
-    }
-
-    Some(match input.untagged() {
-        Value::Array(values) => {
-            let mut out = Vec::with_capacity(values.len());
-            for value in values {
-                match utf8_byte_length_of(value) {
-                    Ok(length) => out.push(Value::Integer(length)),
-                    Err(error) => out.push(error.into_catch_value()),
-                }
-            }
-            Ok(out)
-        }
-        Value::Object(fields) => {
-            let mut out = Vec::with_capacity(fields.len());
-            for value in fields.values() {
-                match utf8_byte_length_of(value) {
-                    Ok(length) => out.push(Value::Integer(length)),
-                    Err(error) => out.push(error.into_catch_value()),
-                }
-            }
-            Ok(out)
-        }
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn try_evaluate_direct_iter_literal_binary_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Binary { left, op, right }] = stages else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-
-    let (literal_side, identity_on_left) = if expr_is_identity_path(left) {
-        (right.as_ref(), true)
-    } else if expr_is_identity_path(right) {
-        (left.as_ref(), false)
-    } else {
-        return None;
-    };
-    if matches!(op, BinaryOp::And | BinaryOp::Or | BinaryOp::Alt) {
-        return None;
-    }
-    let Expr::Literal(literal) = literal_side else {
-        return None;
-    };
-
-    Some(match input.untagged() {
-        Value::Array(values) => values
-            .iter()
-            .map(|value| direct_iter_literal_binary_value(value, *op, literal, identity_on_left))
-            .collect(),
-        Value::Object(fields) => fields
-            .values()
-            .map(|value| direct_iter_literal_binary_value(value, *op, literal, identity_on_left))
-            .collect(),
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn direct_iter_literal_binary_value(
-    value: &Value,
-    op: BinaryOp,
-    literal: &Value,
-    identity_on_left: bool,
-) -> Result<Value, AqError> {
-    let (left, right) = if identity_on_left {
-        (value, literal)
-    } else {
-        (literal, value)
-    };
-    match op {
-        BinaryOp::Add => value_add(left, right),
-        BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            value_math(left, op, right)
-        }
-        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
-            apply_binary_op(left, op, right).map(Value::Bool)
-        }
-        BinaryOp::And | BinaryOp::Or | BinaryOp::Alt => unreachable!(),
-    }
-}
-
-fn try_evaluate_direct_iter_tojson_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(BuiltinExpr::ToJson)] = stages else {
-        return None;
-    };
-    if !matches!(segments.as_slice(), [Segment::Iterate { optional: false }]) {
-        return None;
-    }
-
-    Some(match input.untagged() {
-        Value::Array(values) => values
-            .iter()
-            .map(|value| to_json_of(value).map(Value::String))
-            .collect(),
-        Value::Object(fields) => fields
-            .values()
-            .map(|value| to_json_of(value).map(Value::String))
-            .collect(),
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn try_evaluate_direct_iter_type_filter_values(
-    stages: &[Expr],
-    input: &Value,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let [Expr::Path(PathExpr { segments }), Expr::Builtin(BuiltinExpr::TypeFilter(filter))] =
-        stages
-    else {
-        return None;
-    };
-    let [Segment::Iterate { optional }] = segments.as_slice() else {
-        return None;
-    };
-
-    Some(match input.untagged() {
-        Value::Array(values) => Ok(values
-            .iter()
-            .filter(|value| matches_type_filter(value, *filter))
-            .cloned()
-            .collect()),
-        Value::Object(fields) => Ok(fields
-            .values()
-            .filter(|value| matches_type_filter(value, *filter))
-            .cloned()
-            .collect()),
-        _ if *optional => Ok(Vec::new()),
-        other => Err(iterate_error(other)),
-    })
-}
-
-fn evaluate_plain_query_up_to(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let mut out = Vec::new();
-    for pipeline in &query.outputs {
-        if out.len() >= limit {
-            break;
-        }
-        let remaining = limit.saturating_sub(out.len());
-        let values =
-            evaluate_plain_stages_values(&pipeline.stages, vec![input.clone()], bindings, context)?;
-        out.extend(values.into_iter().take(remaining).map(|value| EvalFrame {
-            value,
-            bindings: bindings.clone(),
-        }));
-    }
-    Ok(out)
-}
-
-fn label_flow_values(flow: LabelFlow<Vec<EvalFrame>>) -> LabelFlow<Vec<Value>> {
-    match flow {
-        LabelFlow::Continue(frames) => LabelFlow::Continue(frames_to_values(frames)),
-        LabelFlow::Break(frames) => LabelFlow::Break(frames_to_values(frames)),
-    }
+    collect_stream(|emit| stream_query_owned(query, input, bindings, context, emit))
 }
 
 fn evaluate_query_up_to(
@@ -2869,1372 +2877,227 @@ fn evaluate_query_up_to(
     bindings: &Bindings,
     context: &EvaluationContext,
     limit: usize,
-) -> Result<Vec<EvalFrame>, AqError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    if let Some(frames) = evaluate_cached_constant_query_up_to(query, bindings, context, limit)? {
-        return Ok(frames);
-    }
-    evaluate_query_up_to_uncached(query, input, bindings, context, limit)
-}
-
-fn evaluate_query_up_to_owned(
-    query: &Query,
-    input: Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Vec<EvalFrame>, AqError> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    if let Some(frames) = evaluate_cached_constant_query_up_to(query, bindings, context, limit)? {
-        return Ok(frames);
-    }
-    evaluate_query_up_to_uncached_owned(query, input, bindings, context, limit)
-}
-
-fn evaluate_query_up_to_uncached(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Vec<EvalFrame>, AqError> {
-    if let Some(stage) = direct_stage_expr(query) {
-        if let Some(frames) = evaluate_direct_stage_up_to(stage, input, bindings, context, limit)? {
-            return Ok(frames);
-        }
-        let frames = evaluate_stage(
-            stage,
-            EvalFrame {
-                value: input.clone(),
-                bindings: bindings.clone(),
-            },
-            context,
-        )?;
-        return Ok(frames.into_iter().take(limit).collect());
-    }
-    if query.functions.is_empty()
-        && query.imported_values.is_empty()
-        && query_has_no_binding_stages(query)
-    {
-        return evaluate_plain_query_up_to(query, input, bindings, context, limit);
-    }
-
-    let scope = prepare_query_scope(query, bindings, context);
-    let (local_bindings, local_context) = if let Some(scope) = &scope {
-        (&scope.bindings, &scope.context)
-    } else {
-        (bindings, context)
-    };
+) -> Result<Vec<Value>, AqError> {
     let mut out = Vec::new();
-    for pipeline in &query.outputs {
-        if out.len() >= limit {
-            break;
-        }
-        let remaining = limit.saturating_sub(out.len());
-        let frames = evaluate_pipeline(pipeline, input, local_bindings, local_context)?;
-        out.extend(frames.into_iter().take(remaining));
+    if limit == 0 {
+        return Ok(out);
     }
-    Ok(out)
-}
-
-fn evaluate_query_up_to_uncached_owned(
-    query: &Query,
-    input: Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Vec<EvalFrame>, AqError> {
-    if let Some(stage) = direct_stage_expr(query) {
-        if let Some(frames) = evaluate_direct_stage_up_to(stage, &input, bindings, context, limit)?
-        {
-            return Ok(frames);
-        }
-        let frames = evaluate_stage(
-            stage,
-            EvalFrame {
-                value: input,
-                bindings: bindings.clone(),
-            },
-            context,
-        )?;
-        return Ok(frames.into_iter().take(limit).collect());
-    }
-    if query.functions.is_empty()
-        && query.imported_values.is_empty()
-        && query_has_no_binding_stages(query)
-    {
-        return evaluate_plain_query_up_to(query, &input, bindings, context, limit);
-    }
-
-    let scope = prepare_query_scope(query, bindings, context);
-    let (local_bindings, local_context) = if let Some(scope) = &scope {
-        (&scope.bindings, &scope.context)
-    } else {
-        (bindings, context)
-    };
-    let mut out = Vec::new();
-    let mut input = Some(input);
-    for (index, pipeline) in query.outputs.iter().enumerate() {
-        if out.len() >= limit {
-            break;
-        }
-        let remaining = limit.saturating_sub(out.len());
-        let pipeline_input = if index + 1 == query.outputs.len() {
-            input.take().unwrap_or(Value::Null)
+    stream_query(query, input, bindings, context, &mut |value| {
+        out.push(value);
+        Ok(if out.len() >= limit {
+            Flow::Stop
         } else {
-            input.as_ref().cloned().unwrap_or(Value::Null)
-        };
-        let frames =
-            evaluate_pipeline_owned(pipeline, pipeline_input, local_bindings, local_context)?;
-        out.extend(frames.into_iter().take(remaining));
-    }
+            Flow::Continue
+        })
+    })?;
     Ok(out)
 }
 
-fn evaluate_direct_stage_up_to(
-    stage: &Expr,
+fn evaluate_query_last(
+    query: &Query,
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-    limit: usize,
-) -> Result<Option<Vec<EvalFrame>>, AqError> {
-    match stage {
-        Expr::Builtin(BuiltinExpr::Range(args)) => {
-            let values = range_of_up_to(args, input, bindings, context, limit)?;
-            Ok(Some(
-                values
-                    .into_iter()
-                    .map(|value| EvalFrame {
-                        value,
-                        bindings: bindings.clone(),
-                    })
-                    .collect(),
-            ))
-        }
-        Expr::Path(path) => {
-            if let Some(values) = evaluate_direct_static_path_up_to(path, input, limit) {
-                return Ok(Some(
-                    values?
-                        .into_iter()
-                        .map(|value| EvalFrame {
-                            value,
-                            bindings: bindings.clone(),
-                        })
-                        .collect(),
-                ));
+) -> Result<Option<Value>, AqError> {
+    if let [pipeline] = query.outputs.as_slice() {
+        if query.functions.is_empty() && query.imported_values.is_empty() {
+            if let Some(result) =
+                try_evaluate_last_range_pipeline(pipeline, input, bindings, context)?
+            {
+                return Ok(result);
             }
-            Ok(None)
         }
-        Expr::Access { base, segments } => {
-            if let Some(values) = evaluate_direct_static_access_up_to(
-                base, segments, input, bindings, context, limit,
-            )? {
-                return Ok(Some(
-                    values
-                        .into_iter()
-                        .map(|value| EvalFrame {
-                            value,
-                            bindings: bindings.clone(),
-                        })
-                        .collect(),
-                ));
-            }
-            Ok(None)
-        }
-        _ => Ok(None),
     }
+    let mut last = None;
+    stream_query(query, input, bindings, context, &mut |value| {
+        last = Some(value);
+        Ok(Flow::Continue)
+    })?;
+    Ok(last)
 }
 
-fn evaluate_direct_static_access_up_to(
-    base: &Expr,
-    segments: &[Segment],
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Option<Vec<Value>>, AqError> {
-    if segments
-        .iter()
-        .any(|segment| matches!(segment, Segment::Lookup { .. } | Segment::Slice { .. }))
-    {
-        return Ok(None);
-    }
-    let base_values = evaluate_expr(base, input, bindings, context)?;
-    let [value] = base_values.as_slice() else {
-        return Ok(None);
-    };
-    if let Some(values) = evaluate_direct_static_segments_up_to(segments, value, limit) {
-        return values.map(Some);
-    }
-    Ok(None)
-}
-
-fn evaluate_cached_constant_query_up_to(
+#[inline(never)]
+fn cached_constant_query_values(
     query: &Query,
     bindings: &Bindings,
     context: &EvaluationContext,
-    limit: usize,
-) -> Result<Option<Vec<EvalFrame>>, AqError> {
+) -> Result<Option<Vec<Value>>, AqError> {
     if !query_is_simple_constant(query) {
         return Ok(None);
     }
-
     let cache_key = format!("{query:?}");
-    let values = if let Some(values) = context.constant_query_values(&cache_key) {
-        values
-    } else {
-        let frames =
-            evaluate_query_up_to_uncached(query, &Value::Null, bindings, context, usize::MAX)?;
-        let values = frames
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        context.cache_constant_query_values(cache_key, values.clone());
-        values
-    };
-
-    Ok(Some(
-        values
-            .into_iter()
-            .take(limit)
-            .map(|value| EvalFrame {
-                value,
-                bindings: bindings.clone(),
-            })
-            .collect(),
-    ))
+    if let Some(values) = context.constant_query_values(&cache_key) {
+        return Ok(Some(values));
+    }
+    let values =
+        collect_stream(|emit| stream_query_pipelines(query, Value::Null, bindings, context, emit))?;
+    context.cache_constant_query_values(cache_key, values.clone());
+    Ok(Some(values))
 }
 
-fn evaluate_query_catching_label(
+fn stream_query(
     query: &Query,
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    let scope = prepare_query_scope(query, bindings, context);
-    let (local_bindings, local_context) = if let Some(scope) = &scope {
-        (&scope.bindings, &scope.context)
-    } else {
-        (bindings, context)
-    };
-    let mut out = Vec::new();
-    for pipeline in &query.outputs {
-        match evaluate_pipeline_catching_label(
-            pipeline,
-            input,
-            local_bindings,
-            local_context,
-            catch_label,
-        )? {
-            LabelFlow::Continue(frames) => out.extend(frames),
-            LabelFlow::Break(frames) => {
-                out.extend(frames);
-                return Ok(LabelFlow::Break(out));
-            }
-        }
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if let Some(stage) = direct_stage_expr(query) {
+        return stream_expr(stage, input, bindings, context, emit);
     }
-    Ok(LabelFlow::Continue(out))
+    if let Some(values) = cached_constant_query_values(query, bindings, context)? {
+        return emit_values(values, emit);
+    }
+    stream_query_pipelines(query, input.clone(), bindings, context, emit)
 }
 
-fn evaluate_pipeline(
-    pipeline: &Pipeline,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    evaluate_stages(
-        &pipeline.stages,
-        vec![EvalFrame {
-            value: input.clone(),
-            bindings: bindings.clone(),
-        }],
-        context,
-    )
-}
-
-fn evaluate_pipeline_owned(
-    pipeline: &Pipeline,
+fn stream_query_owned(
+    query: &Query,
     input: Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    evaluate_stages(
-        &pipeline.stages,
-        vec![EvalFrame {
-            value: input,
-            bindings: bindings.clone(),
-        }],
-        context,
-    )
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if let Some(values) = cached_constant_query_values(query, bindings, context)? {
+        return emit_values(values, emit);
+    }
+    stream_query_pipelines(query, input, bindings, context, emit)
 }
 
-fn evaluate_pipeline_last(
-    pipeline: &Pipeline,
-    input: &Value,
+fn stream_query_pipelines(
+    query: &Query,
+    input: Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Option<EvalFrame>, AqError> {
-    if let Some(result) = try_evaluate_last_range_pipeline(pipeline, input, bindings, context)? {
-        return Ok(result);
-    }
-
-    evaluate_stages_last(
-        &pipeline.stages,
-        vec![EvalFrame {
-            value: input.clone(),
-            bindings: bindings.clone(),
-        }],
-        context,
-    )
-}
-
-fn evaluate_pipeline_preserving_partial(
-    pipeline: &Pipeline,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    evaluate_stages_preserving_partial(
-        &pipeline.stages,
-        vec![EvalFrame {
-            value: input.clone(),
-            bindings: bindings.clone(),
-        }],
-        context,
-    )
-}
-
-fn evaluate_pipeline_catching_label(
-    pipeline: &Pipeline,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    evaluate_stages_catching_label(
-        &pipeline.stages,
-        vec![EvalFrame {
-            value: input.clone(),
-            bindings: bindings.clone(),
-        }],
-        context,
-        catch_label,
-    )
-}
-
-fn evaluate_stages(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let Some(index) = stages
-        .iter()
-        .position(|expr| matches!(expr, Expr::BindingAlt { .. }))
-    else {
-        return evaluate_plain_stages(stages, frames, context);
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let scope = prepare_query_scope(query, bindings, context);
+    let (bindings, context) = match &scope {
+        Some(scope) => (&scope.bindings, &scope.context),
+        None => (bindings, context),
     };
-
-    let prefix = evaluate_plain_stages(&stages[..index], frames, context)?;
-    let Expr::BindingAlt { expr, patterns } = &stages[index] else {
-        return Err(AqError::Query(
-            "internal error: binding alternative lookup desynchronized".to_string(),
-        ));
-    };
-
-    let mut out = Vec::new();
-    for frame in prefix {
-        out.extend(evaluate_binding_alternatives(
-            expr,
-            patterns,
-            &stages[index + 1..],
-            frame,
-            context,
-        )?);
-    }
-    Ok(out)
-}
-
-fn evaluate_stages_last(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-) -> Result<Option<EvalFrame>, AqError> {
-    let Some(index) = stages
-        .iter()
-        .position(|expr| matches!(expr, Expr::BindingAlt { .. }))
-    else {
-        return evaluate_plain_stages_last(stages, frames, context);
-    };
-
-    let prefix = evaluate_plain_stages(&stages[..index], frames, context)?;
-    let Expr::BindingAlt { expr, patterns } = &stages[index] else {
-        return Err(AqError::Query(
-            "internal error: binding alternative lookup desynchronized".to_string(),
-        ));
-    };
-
-    let mut last = None;
-    for frame in prefix {
-        let frames =
-            evaluate_binding_alternatives(expr, patterns, &stages[index + 1..], frame, context)?;
-        if let Some(frame) = frames.into_iter().last() {
-            last = Some(frame);
-        }
-    }
-    Ok(last)
-}
-
-fn evaluate_stages_preserving_partial(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let Some(index) = stages
-        .iter()
-        .position(|expr| matches!(expr, Expr::BindingAlt { .. }))
-    else {
-        return evaluate_plain_stages_preserving_partial(stages, frames, context);
-    };
-
-    let prefix = evaluate_plain_stages_preserving_partial(&stages[..index], frames, context)?;
-    let Expr::BindingAlt { expr, patterns } = &stages[index] else {
-        return Err(PartialEvaluation {
-            partial: Vec::new(),
-            error: AqError::Query(
-                "internal error: binding alternative lookup desynchronized".to_string(),
-            ),
-        });
-    };
-
-    let mut out = Vec::new();
-    for frame in prefix {
-        match evaluate_binding_alternatives_preserving_partial(
-            expr,
-            patterns,
-            &stages[index + 1..],
-            frame,
-            context,
-        ) {
-            Ok(frames) => out.extend(frames),
-            Err(PartialEvaluation { partial, error }) => {
-                out.extend(partial);
-                return Err(PartialEvaluation {
-                    partial: out,
-                    error,
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn evaluate_stages_catching_label(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    let Some(index) = stages
-        .iter()
-        .position(|expr| matches!(expr, Expr::BindingAlt { .. }))
-    else {
-        return evaluate_plain_stages_catching_label(stages, frames, context, catch_label);
-    };
-
-    let prefix =
-        match evaluate_plain_stages_catching_label(&stages[..index], frames, context, catch_label)?
-        {
-            LabelFlow::Continue(frames) => frames,
-            LabelFlow::Break(frames) => return Ok(LabelFlow::Break(frames)),
+    let mut input = Some(input);
+    for (index, pipeline) in query.outputs.iter().enumerate() {
+        let pipeline_input = if index + 1 == query.outputs.len() {
+            input.take().unwrap_or(Value::Null)
+        } else {
+            input.clone().unwrap_or(Value::Null)
         };
-    let Expr::BindingAlt { expr, patterns } = &stages[index] else {
-        return Err(AqError::Query(
-            "internal error: binding alternative lookup desynchronized".to_string(),
-        ));
+        if stream_stages(&pipeline.stages, pipeline_input, bindings, context, emit)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+    }
+    Ok(Flow::Continue)
+}
+
+fn stream_stages(
+    stages: &[Expr],
+    input: Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let Some((stage, rest)) = stages.split_first() else {
+        return emit(input);
     };
-
-    let mut out = Vec::new();
-    for frame in prefix {
-        match evaluate_binding_alternatives_catching_label(
-            expr,
-            patterns,
-            &stages[index + 1..],
-            frame,
-            context,
-            catch_label,
-        )? {
-            LabelFlow::Continue(frames) => out.extend(frames),
-            LabelFlow::Break(frames) => {
-                out.extend(frames);
-                return Ok(LabelFlow::Break(out));
-            }
+    match stage {
+        Expr::Bind { expr, pattern } => {
+            stream_expr(expr, &input, bindings, context, &mut |bound| {
+                let mut bound_bindings = bindings.clone();
+                bind_pattern(pattern, &bound, &mut bound_bindings, context)?;
+                stream_stages(rest, input.clone(), &bound_bindings, context, emit)
+            })
         }
+        Expr::BindingAlt { expr, patterns } => {
+            stream_binding_alternatives(expr, patterns, rest, &input, bindings, context, emit)
+        }
+        Expr::Assign { path, op, value } => {
+            let values = evaluate_assign_owned(path, *op, value, input, bindings, context)?;
+            stream_stage_values(values, rest, bindings, context, emit)
+        }
+        Expr::Binary {
+            left,
+            op: BinaryOp::Add,
+            right,
+        } => {
+            // Owning the stage input lets the sum extend an unshared left
+            // operand in place, so `. + [$x]` on a `reduce` accumulator does
+            // not copy it. A `.` operand is the input itself, so it is handed
+            // over rather than cloned (evaluating it has no effects to order).
+            let (left_values, right_values) = if expr_is_identity_path(left) {
+                let right_values = evaluate_expr(right, &input, bindings, context)?;
+                (vec![input], right_values)
+            } else {
+                let left_values = evaluate_expr(left, &input, bindings, context)?;
+                let right_values = evaluate_expr(right, &input, bindings, context)?;
+                drop(input);
+                (left_values, right_values)
+            };
+            let values = add_value_lists(left_values, &right_values)?;
+            stream_stage_values(values, rest, bindings, context, emit)
+        }
+        _ if rest.is_empty() => stream_expr(stage, &input, bindings, context, emit),
+        _ => stream_expr(stage, &input, bindings, context, &mut |value| {
+            stream_stages(rest, value, bindings, context, emit)
+        }),
     }
-    Ok(LabelFlow::Continue(out))
 }
 
-fn evaluate_plain_stages(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
+fn stream_stage_values(
+    values: Vec<Value>,
+    rest: &[Expr],
+    bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let mut current = frames;
-    let mut remaining = stages;
-    while let Some((stage, suffix)) = remaining.split_first() {
-        if stages_start_with_singleton_array_reduce_tojson_contains_skip_marker(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_singleton_array_reduce_tojson_contains_skip_marker_stages(
-                    remaining, &current, context,
-                )?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_repeat_string_slice_array(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_repeat_string_slice_array_stages(remaining, &current)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_pow2_log2_round(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_pow2_log2_round_stages(remaining, &current)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_sparse_array_reduce_tail_slice(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_sparse_array_reduce_tail_slice_stages(remaining, &current, context)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_tojson_contains_skip_marker(remaining) {
-            let (consumed, fused_frames) = apply_tojson_contains_skip_marker_stages(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_literal_strptime_mktime(remaining) {
-            let format = literal_strptime_mktime_format_in_stages(remaining)
-                .expect("validated literal strptime->mktime stages");
-            let (consumed, fused_frames) = apply_strptime_mktime_stages(current, format)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_rfc3339_roundtrip(remaining) {
-            let (consumed, fused_frames) = apply_rfc3339_roundtrip_stages(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if let Some(fused_frames) = try_apply_bind_value_only_stages(remaining, &current, context) {
-            current = fused_frames?;
-            break;
-        }
-        current = apply_stage(stage, current, context)?;
-        remaining = suffix;
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if rest.is_empty() {
+        return emit_values(values, emit);
     }
-    Ok(current)
+    for value in values {
+        if stream_stages(rest, value, bindings, context, emit)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+    }
+    Ok(Flow::Continue)
 }
 
-fn evaluate_plain_stages_last(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
+#[inline(never)]
+fn stream_binding_alternatives(
+    expr: &Expr,
+    patterns: &[BindingPattern],
+    suffix: &[Expr],
+    input: &Value,
+    bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Option<EvalFrame>, AqError> {
-    if stages_start_with_singleton_array_reduce_tojson_contains_skip_marker(stages) {
-        if let Some((consumed, fused_frames)) =
-            try_apply_singleton_array_reduce_tojson_contains_skip_marker_stages(
-                stages, &frames, context,
-            )?
-        {
-            return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-        }
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let mut base_bindings = bindings.clone();
+    for name in binding_alternative_variables(patterns) {
+        base_bindings.insert_value(name, Value::Null);
     }
-    if stages_start_with_repeat_string_slice_array(stages) {
-        if let Some((consumed, fused_frames)) =
-            try_apply_repeat_string_slice_array_stages(stages, &frames)?
-        {
-            return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-        }
-    }
-    if stages_start_with_pow2_log2_round(stages) {
-        if let Some((consumed, fused_frames)) = try_apply_pow2_log2_round_stages(stages, &frames)? {
-            return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-        }
-    }
-    if stages_start_with_sparse_array_reduce_tail_slice(stages) {
-        if let Some((consumed, fused_frames)) =
-            try_apply_sparse_array_reduce_tail_slice_stages(stages, &frames, context)?
-        {
-            return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-        }
-    }
-    if stages_start_with_tojson_contains_skip_marker(stages) {
-        let (consumed, fused_frames) = apply_tojson_contains_skip_marker_stages(frames)?;
-        return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-    }
-    if stages_start_with_literal_strptime_mktime(stages) {
-        let format = literal_strptime_mktime_format_in_stages(stages)
-            .expect("validated literal strptime->mktime stages");
-        let (consumed, fused_frames) = apply_strptime_mktime_stages(frames, format)?;
-        return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-    }
-    if stages_start_with_rfc3339_roundtrip(stages) {
-        let (consumed, fused_frames) = apply_rfc3339_roundtrip_stages(frames)?;
-        return evaluate_plain_stages_last(&stages[consumed..], fused_frames, context);
-    }
-
-    let Some((stage, suffix)) = stages.split_first() else {
-        return Ok(frames.into_iter().last());
-    };
-
-    let mut last = None;
-    for frame in frames {
-        let next_frames = evaluate_stage(stage, frame, context)?;
-        if let Some(frame) = evaluate_plain_stages_last(suffix, next_frames, context)? {
-            last = Some(frame);
-        }
-    }
-    Ok(last)
-}
-
-fn evaluate_plain_stages_preserving_partial(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let mut current = frames;
-    let mut remaining = stages;
-    while let Some((stage, suffix)) = remaining.split_first() {
-        if stages_start_with_singleton_array_reduce_tojson_contains_skip_marker(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_singleton_array_reduce_tojson_contains_skip_marker_stages(
-                    remaining, &current, context,
-                )
-                .map_err(|error| PartialEvaluation {
-                    partial: Vec::new(),
-                    error,
-                })?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
+    stream_expr(expr, input, bindings, context, &mut |bound| {
+        let mut last_error = None;
+        for pattern in patterns {
+            let mut pattern_bindings = base_bindings.clone();
+            if let Err(error) = bind_pattern(pattern, &bound, &mut pattern_bindings, context) {
+                if error.is_uncatchable() {
+                    return Err(error);
+                }
+                last_error = Some(error);
                 continue;
             }
-        }
-        if stages_start_with_repeat_string_slice_array(remaining) {
-            if let Some((consumed, fused_frames)) = try_apply_repeat_string_slice_array_stages(
-                remaining, &current,
-            )
-            .map_err(|error| PartialEvaluation {
-                partial: Vec::new(),
-                error,
+            match stream_guarded(emit, |emit| {
+                stream_stages(suffix, input.clone(), &pattern_bindings, context, emit)
             })? {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
+                Ok(flow) => return Ok(flow),
+                Err(error) if error.is_uncatchable() => return Err(error),
+                Err(error) => last_error = Some(error),
             }
         }
-        if stages_start_with_pow2_log2_round(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_pow2_log2_round_stages(remaining, &current).map_err(|error| {
-                    PartialEvaluation {
-                        partial: Vec::new(),
-                        error,
-                    }
-                })?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_sparse_array_reduce_tail_slice(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_sparse_array_reduce_tail_slice_stages(remaining, &current, context)
-                    .map_err(|error| PartialEvaluation {
-                        partial: Vec::new(),
-                        error,
-                    })?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_tojson_contains_skip_marker(remaining) {
-            let (consumed, fused_frames) =
-                apply_tojson_contains_skip_marker_stages_preserving_partial(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_literal_strptime_mktime(remaining) {
-            let format = literal_strptime_mktime_format_in_stages(remaining)
-                .expect("validated literal strptime->mktime stages");
-            let (consumed, fused_frames) =
-                apply_strptime_mktime_stages_preserving_partial(current, format)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_rfc3339_roundtrip(remaining) {
-            let (consumed, fused_frames) =
-                apply_rfc3339_roundtrip_stages_preserving_partial(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        current = apply_stage_preserving_partial(stage, current, context)?;
-        remaining = suffix;
-    }
-    Ok(current)
-}
-
-fn evaluate_plain_stages_catching_label(
-    stages: &[Expr],
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    let mut current = frames;
-    let mut remaining = stages;
-    while let Some((stage, suffix)) = remaining.split_first() {
-        if stages_start_with_singleton_array_reduce_tojson_contains_skip_marker(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_singleton_array_reduce_tojson_contains_skip_marker_stages(
-                    remaining, &current, context,
-                )?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_repeat_string_slice_array(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_repeat_string_slice_array_stages(remaining, &current)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_pow2_log2_round(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_pow2_log2_round_stages(remaining, &current)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_sparse_array_reduce_tail_slice(remaining) {
-            if let Some((consumed, fused_frames)) =
-                try_apply_sparse_array_reduce_tail_slice_stages(remaining, &current, context)?
-            {
-                current = fused_frames;
-                remaining = &remaining[consumed..];
-                continue;
-            }
-        }
-        if stages_start_with_tojson_contains_skip_marker(remaining) {
-            let (consumed, fused_frames) = apply_tojson_contains_skip_marker_stages(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_literal_strptime_mktime(remaining) {
-            let format = literal_strptime_mktime_format_in_stages(remaining)
-                .expect("validated literal strptime->mktime stages");
-            let (consumed, fused_frames) = apply_strptime_mktime_stages(current, format)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        if stages_start_with_rfc3339_roundtrip(remaining) {
-            let (consumed, fused_frames) = apply_rfc3339_roundtrip_stages(current)?;
-            current = fused_frames;
-            remaining = &remaining[consumed..];
-            continue;
-        }
-        match apply_stage_catching_label(stage, current, context, catch_label)? {
-            LabelFlow::Continue(next) => {
-                current = next;
-                remaining = suffix;
-            }
-            LabelFlow::Break(next) => return Ok(LabelFlow::Break(next)),
-        }
-    }
-    Ok(LabelFlow::Continue(current))
-}
-
-fn try_apply_pow2_log2_round_stages(
-    stages: &[Expr],
-    frames: &[EvalFrame],
-) -> Result<Option<(usize, Vec<EvalFrame>)>, AqError> {
-    let [Expr::Builtin(BuiltinExpr::Pow { base, exponent }), Expr::Builtin(BuiltinExpr::Log2), Expr::Builtin(BuiltinExpr::Round), ..] =
-        stages
-    else {
-        return Ok(None);
-    };
-    if !query_is_identity(exponent) || !query_is_numeric_literal(base, 2.0) {
-        return Ok(None);
-    }
-    if !frames
-        .iter()
-        .all(|frame| value_is_pow2_log2_round_safe(&frame.value))
-    {
-        return Ok(None);
-    }
-
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        out.push(EvalFrame {
-            value: round_of(&frame.value)?,
-            bindings: frame.bindings.clone(),
-        });
-    }
-    Ok(Some((3, out)))
-}
-
-fn try_apply_repeat_string_slice_array_stages(
-    stages: &[Expr],
-    frames: &[EvalFrame],
-) -> Result<Option<(usize, Vec<EvalFrame>)>, AqError> {
-    let [Expr::Binary {
-        left,
-        op: BinaryOp::Mul,
-        right,
-    }, Expr::Array(items), ..] = stages
-    else {
-        return Ok(None);
-    };
-    let repeat_count = if expr_is_identity_path(left) {
-        expr_numeric_constant(right)
-    } else if expr_is_identity_path(right) {
-        expr_numeric_constant(left)
-    } else {
-        None
-    };
-    let Some(repeat_count) = repeat_count else {
-        return Ok(None);
-    };
-    if !repeat_count.is_finite() || repeat_count < 0.0 {
-        return Ok(None);
-    }
-
-    let [Expr::Subquery(query)] = items.as_slice() else {
-        return Ok(None);
-    };
-    let Some(slices) = query_collects_string_slices(query) else {
-        return Ok(None);
-    };
-
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let Value::String(text) = frame.value.untagged() else {
-            return Ok(None);
-        };
-        out.push(EvalFrame {
-            value: repeated_string_slice_array_value(text, repeat_count, &slices)?,
-            bindings: frame.bindings.clone(),
-        });
-    }
-    Ok(Some((2, out)))
-}
-
-fn try_apply_singleton_array_reduce_tojson_contains_skip_marker_stages(
-    stages: &[Expr],
-    frames: &[EvalFrame],
-    context: &EvaluationContext,
-) -> Result<Option<(usize, Vec<EvalFrame>)>, AqError> {
-    let [Expr::Reduce {
-        source,
-        pattern,
-        init,
-        update,
-    }, Expr::Builtin(BuiltinExpr::ToJson), Expr::Builtin(BuiltinExpr::Contains(expected)), ..] =
-        stages
-    else {
-        return Ok(None);
-    };
-    let Expr::Literal(Value::String(value)) = expected.as_ref() else {
-        return Ok(None);
-    };
-    if value != JSON_SKIP_MARKER
-        || !matches!(pattern, BindingPattern::Variable(_))
-        || !query_is_empty_array_literal(init)
-        || !query_wraps_input_in_singleton_array(update)
-    {
-        return Ok(None);
-    }
-
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let Some(iterations) =
-            direct_range_iteration_count(source, &frame.value, &frame.bindings, context)?
-        else {
-            return Ok(None);
-        };
-        out.push(EvalFrame {
-            value: Value::Bool(iterations.saturating_add(1) > MAX_JSON_PRINT_DEPTH),
-            bindings: frame.bindings.clone(),
-        });
-    }
-    Ok(Some((3, out)))
-}
-
-fn try_apply_sparse_array_reduce_tail_slice_stages(
-    stages: &[Expr],
-    frames: &[EvalFrame],
-    context: &EvaluationContext,
-) -> Result<Option<(usize, Vec<EvalFrame>)>, AqError> {
-    let [Expr::Reduce {
-        source,
-        pattern,
-        init,
-        update,
-    }, Expr::Path(PathExpr { segments }), ..] = stages
-    else {
-        return Ok(None);
-    };
-    let [Segment::Slice {
-        start,
-        end,
-        optional: false,
-    }] = segments.as_slice()
-    else {
-        return Ok(None);
-    };
-
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        if sparse_array_reduce_assignment_binding_name(
-            pattern,
-            init,
-            update,
-            &frame.value,
-            &frame.bindings,
-            context,
-        )?
-        .is_none()
-        {
-            return Ok(None);
-        }
-        let Some(indexes) =
-            direct_range_exact_integer_values(source, &frame.value, &frame.bindings, context)?
-        else {
-            return Ok(None);
-        };
-        out.push(EvalFrame {
-            value: sparse_array_slice_from_indexes(&indexes, *start, *end)?,
-            bindings: frame.bindings.clone(),
-        });
-    }
-    Ok(Some((2, out)))
-}
-
-fn stages_start_with_sparse_array_reduce_tail_slice(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Reduce { .. },
-            Expr::Path(PathExpr { segments }),
-            ..
-        ] if matches!(
-            segments.as_slice(),
-            [Segment::Slice {
-                optional: false,
-                ..
-            }]
-        )
-    )
-}
-
-fn stages_start_with_singleton_array_reduce_tojson_contains_skip_marker(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Reduce { .. },
-            Expr::Builtin(BuiltinExpr::ToJson),
-            Expr::Builtin(BuiltinExpr::Contains(_)),
-            ..
-        ]
-    )
-}
-
-fn stages_start_with_repeat_string_slice_array(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Binary {
-                op: BinaryOp::Mul,
-                ..
-            },
-            Expr::Array(items),
-            ..
-        ] if matches!(items.as_slice(), [Expr::Subquery(_)])
-    )
-}
-
-fn stages_start_with_pow2_log2_round(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Builtin(BuiltinExpr::Pow { .. }),
-            Expr::Builtin(BuiltinExpr::Log2),
-            Expr::Builtin(BuiltinExpr::Round),
-            ..
-        ]
-    )
-}
-
-fn apply_rfc3339_roundtrip_stages(
-    frames: Vec<EvalFrame>,
-) -> Result<(usize, Vec<EvalFrame>), AqError> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = rfc3339_roundtrip_of(&frame.value)?;
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn apply_strptime_mktime_stages(
-    frames: Vec<EvalFrame>,
-    format: &str,
-) -> Result<(usize, Vec<EvalFrame>), AqError> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = strptime_mktime_of(&frame.value, format)?;
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn apply_tojson_contains_skip_marker_stages(
-    frames: Vec<EvalFrame>,
-) -> Result<(usize, Vec<EvalFrame>), AqError> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = match frame.value.json_text_contains_skip_marker_fast_path() {
-            Some(found) => Value::Bool(found),
-            None => Value::Bool(to_json_of(&frame.value)?.contains(JSON_SKIP_MARKER)),
-        };
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn apply_tojson_contains_skip_marker_stages_preserving_partial(
-    frames: Vec<EvalFrame>,
-) -> Result<(usize, Vec<EvalFrame>), PartialEvaluation<Vec<EvalFrame>>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = match frame.value.json_text_contains_skip_marker_fast_path() {
-            Some(found) => Value::Bool(found),
-            None => match to_json_of(&frame.value) {
-                Ok(rendered) => Value::Bool(rendered.contains(JSON_SKIP_MARKER)),
-                Err(error) => {
-                    return Err(PartialEvaluation {
-                        partial: out,
-                        error,
-                    });
-                }
-            },
-        };
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn apply_strptime_mktime_stages_preserving_partial(
-    frames: Vec<EvalFrame>,
-    format: &str,
-) -> Result<(usize, Vec<EvalFrame>), PartialEvaluation<Vec<EvalFrame>>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = match strptime_mktime_of(&frame.value, format) {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(PartialEvaluation {
-                    partial: out,
-                    error,
-                });
-            }
-        };
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn apply_rfc3339_roundtrip_stages_preserving_partial(
-    frames: Vec<EvalFrame>,
-) -> Result<(usize, Vec<EvalFrame>), PartialEvaluation<Vec<EvalFrame>>> {
-    let mut out = Vec::with_capacity(frames.len());
-    for frame in frames {
-        let bindings = frame.bindings.clone();
-        let value = match rfc3339_roundtrip_of(&frame.value) {
-            Ok(value) => value,
-            Err(error) => {
-                return Err(PartialEvaluation {
-                    partial: out,
-                    error,
-                })
-            }
-        };
-        dispose_value(frame.value);
-        out.push(EvalFrame { value, bindings });
-    }
-    Ok((2, out))
-}
-
-fn stages_start_with_rfc3339_roundtrip(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Builtin(BuiltinExpr::StrFTime(format)),
-            Expr::Builtin(BuiltinExpr::StrPTime(parse_format)),
-            ..
-        ] if literal_time_format_argument(format.as_ref()) == Some(RFC3339_UTC_SECONDS_FORMAT)
-            && literal_time_format_argument(parse_format.as_ref()) == Some(RFC3339_UTC_SECONDS_FORMAT)
-    )
-}
-
-fn literal_strptime_mktime_format_expr(stages: &[Expr]) -> Option<&Expr> {
-    let [Expr::Builtin(BuiltinExpr::StrPTime(format)), Expr::Builtin(BuiltinExpr::MkTime), ..] =
-        stages
-    else {
-        return None;
-    };
-    Some(format.as_ref())
-}
-
-fn literal_strptime_mktime_format_in_stages(stages: &[Expr]) -> Option<&str> {
-    let format_expr = literal_strptime_mktime_format_expr(stages)?;
-    literal_time_format_argument(format_expr)
-}
-
-fn stages_start_with_literal_strptime_mktime(stages: &[Expr]) -> bool {
-    literal_strptime_mktime_format_in_stages(stages).is_some()
-}
-
-fn stages_start_with_tojson_contains_skip_marker(stages: &[Expr]) -> bool {
-    matches!(
-        stages,
-        [
-            Expr::Builtin(BuiltinExpr::ToJson),
-            Expr::Builtin(BuiltinExpr::Contains(expected)),
-            ..
-        ] if matches!(
-            expected.as_ref(),
-            Expr::Literal(Value::String(value)) if value == JSON_SKIP_MARKER
-        )
-    )
-}
-
-fn rfc3339_roundtrip_of(value: &Value) -> Result<Value, AqError> {
-    let (datetime, _) = value_to_utc_datetime("strftime/1", value)?;
-    Ok(parsed_datetime_value(&datetime, 0))
-}
-
-fn evaluate_binding_alternatives(
-    expr: &Expr,
-    patterns: &[BindingPattern],
-    suffix: &[Expr],
-    frame: EvalFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let bound_values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-    let variables = binding_alternative_variables(patterns);
-    let mut base_bindings = frame.bindings.clone();
-    for name in &variables {
-        base_bindings.insert_value(name.clone(), Value::Null);
-    }
-    let mut out = Vec::new();
-
-    for bound_value in bound_values {
-        let mut last_error = None;
-        let mut succeeded = false;
-
-        for pattern in patterns {
-            let mut bindings = base_bindings.clone();
-
-            match bind_pattern(pattern, &bound_value, &mut bindings, context) {
-                Ok(()) => {
-                    if suffix.is_empty() {
-                        out.push(EvalFrame {
-                            value: frame.value.clone(),
-                            bindings,
-                        });
-                        succeeded = true;
-                        break;
-                    }
-
-                    if let [stage] = suffix {
-                        if let Some(value) =
-                            direct_single_value_expr_value(stage, &frame.value, &bindings)
-                        {
-                            out.push(EvalFrame { value, bindings });
-                            succeeded = true;
-                            break;
-                        }
-                    }
-
-                    if stages_are_value_only(suffix) {
-                        match evaluate_plain_stages_values(
-                            suffix,
-                            vec![frame.value.clone()],
-                            &bindings,
-                            context,
-                        ) {
-                            Ok(values) => {
-                                out.extend(values.into_iter().map(|value| EvalFrame {
-                                    value,
-                                    bindings: bindings.clone(),
-                                }));
-                                succeeded = true;
-                                break;
-                            }
-                            Err(error) => {
-                                last_error = Some(error);
-                            }
-                        }
-                        continue;
-                    }
-
-                    match evaluate_stages(
-                        suffix,
-                        vec![EvalFrame {
-                            value: frame.value.clone(),
-                            bindings,
-                        }],
-                        context,
-                    ) {
-                        Ok(frames) => {
-                            out.extend(frames);
-                            succeeded = true;
-                            break;
-                        }
-                        Err(error) => {
-                            last_error = Some(error);
-                        }
-                    }
-                }
-                Err(error) => {
-                    last_error = Some(error);
-                }
-            }
-        }
-
-        if !succeeded {
-            return Err(last_error.unwrap_or_else(|| {
-                AqError::Query(
-                    "internal error: binding alternative produced no outcome".to_string(),
-                )
-            }));
-        }
-    }
-
-    Ok(out)
-}
-
-fn evaluate_binding_alternatives_preserving_partial(
-    expr: &Expr,
-    patterns: &[BindingPattern],
-    suffix: &[Expr],
-    frame: EvalFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let bound_values =
-        evaluate_expr(expr, &frame.value, &frame.bindings, context).map_err(|error| {
-            PartialEvaluation {
-                partial: Vec::new(),
-                error,
-            }
-        })?;
-    let variables = binding_alternative_variables(patterns);
-    let mut base_bindings = frame.bindings.clone();
-    for name in &variables {
-        base_bindings.insert_value(name.clone(), Value::Null);
-    }
-    let mut out = Vec::new();
-
-    for bound_value in bound_values {
-        let mut last_error = None;
-        let mut last_partial = Vec::new();
-        let mut succeeded = false;
-
-        for pattern in patterns {
-            let mut bindings = base_bindings.clone();
-
-            match bind_pattern(pattern, &bound_value, &mut bindings, context) {
-                Ok(()) => match evaluate_stages_preserving_partial(
-                    suffix,
-                    vec![EvalFrame {
-                        value: frame.value.clone(),
-                        bindings,
-                    }],
-                    context,
-                ) {
-                    Ok(frames) => {
-                        out.extend(frames);
-                        succeeded = true;
-                        break;
-                    }
-                    Err(PartialEvaluation { partial, error }) => {
-                        last_error = Some(error);
-                        last_partial = partial;
-                    }
-                },
-                Err(error) => {
-                    last_error = Some(error);
-                    last_partial = Vec::new();
-                }
-            }
-        }
-
-        if !succeeded {
-            return Err(PartialEvaluation {
-                partial: last_partial,
-                error: last_error.unwrap_or_else(|| {
-                    AqError::Query(
-                        "internal error: binding alternative produced no outcome".to_string(),
-                    )
-                }),
-            });
-        }
-    }
-
-    Ok(out)
+        Err(last_error.unwrap_or_else(|| {
+            AqError::Query("internal error: binding alternative produced no outcome".to_string())
+        }))
+    })
 }
 
 fn binding_alternative_variables(patterns: &[BindingPattern]) -> Vec<String> {
@@ -4266,338 +3129,505 @@ fn collect_binding_pattern_variables(pattern: &BindingPattern, names: &mut BTree
     }
 }
 
-fn apply_stage(
+/// Streams expressions that can produce many (or unboundedly many) outputs,
+/// so consumers such as `limit`, `first` and `label`/`break` can stop them
+/// early and outputs produced before an error are kept. Everything else is
+/// evaluated eagerly by `evaluate_expr`.
+fn stream_expr(
     expr: &Expr,
-    frames: Vec<EvalFrame>,
+    input: &Value,
+    bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let mut out = Vec::new();
-    for frame in frames {
-        out.extend(evaluate_stage(expr, frame, context)?);
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    match expr {
+        Expr::Path(path) => stream_path(path, input, bindings, context, emit),
+        Expr::Subquery(query) => stream_query(query, input, bindings, context, emit),
+        Expr::FunctionCall { name, args } => {
+            stream_function_call(name, args, input, bindings, context, emit)
+        }
+        Expr::If {
+            branches,
+            else_branch,
+        } => {
+            if let Some(value) =
+                direct_single_value_if_value(branches, else_branch, input, bindings)
+            {
+                return emit(value);
+            }
+            stream_if_chain(branches, else_branch, input, bindings, context, emit)
+        }
+        Expr::Try { body, catch } => {
+            stream_try(body, catch.as_deref(), input, bindings, context, emit)
+        }
+        Expr::Label { name, body } => {
+            match stream_guarded(emit, |emit| {
+                stream_query(body, input, bindings, context, emit)
+            })? {
+                Err(AqError::BreakLabel(label)) if label == *name => Ok(Flow::Continue),
+                result => result,
+            }
+        }
+        Expr::Break(name) => Err(AqError::BreakLabel(name.clone())),
+        Expr::ForEach {
+            source,
+            pattern,
+            init,
+            update,
+            extract,
+        } => stream_foreach(
+            &ForeachSpec {
+                source,
+                pattern,
+                init,
+                update,
+                extract,
+            },
+            input,
+            bindings,
+            context,
+            emit,
+        ),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Alt,
+            right,
+        } => stream_alt(left, right, input, bindings, context, emit),
+        Expr::Builtin(builtin) => stream_builtin(builtin, input, bindings, context, emit),
+        _ => emit_values(evaluate_expr(expr, input, bindings, context)?, emit),
     }
-    Ok(out)
 }
 
-fn dispose_value(value: Value) {
-    if !value.nesting_depth_exceeds(LARGE_VALUE_STACK_THRESHOLD) {
-        drop(value);
-        return;
+#[inline(never)]
+fn stream_path(
+    path: &PathExpr,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let Some((Segment::Iterate { optional }, prefix)) = path.segments.split_last() else {
+        return emit_values(
+            evaluate_path_with_bindings(path, input, bindings, context)?,
+            emit,
+        );
+    };
+    let iterate = |value: &Value, emit: &mut Emit<'_>| -> Result<Flow, AqError> {
+        match value.untagged() {
+            Value::Array(items) => {
+                for item in items.iter() {
+                    if emit(item.clone())? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            Value::Object(fields) => {
+                for item in fields.values() {
+                    if emit(item.clone())? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+                Ok(Flow::Continue)
+            }
+            _ if *optional => Ok(Flow::Continue),
+            other => Err(iterate_error(other)),
+        }
+    };
+    if prefix.is_empty() {
+        return iterate(input, emit);
     }
+    let bases = match evaluate_direct_static_segments_up_to(prefix, input, usize::MAX) {
+        Some(values) => values?,
+        None => apply_segments(prefix, vec![input.clone()], input, bindings, context)?,
+    };
+    for base in &bases {
+        if iterate(base, emit)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+    }
+    Ok(Flow::Continue)
+}
 
-    if let Ok(handle) = thread::Builder::new()
-        .stack_size(LARGE_VALUE_STACK_SIZE)
-        .spawn(move || drop(value))
-    {
-        let _ = handle.join();
+fn stream_function_call(
+    name: &str,
+    args: &Rc<[Query]>,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    context.ensure_stack_headroom()?;
+    let (body, call_bindings, call_context) = function_call_frame(name, args, bindings, context)?;
+    match body {
+        CallBody::Arg(query) => stream_query(query, input, &call_bindings, &call_context, emit),
+        CallBody::User(body) => {
+            stream_function_body(body, input.clone(), call_bindings, call_context, emit)
+        }
     }
 }
 
-fn apply_stage_preserving_partial(
-    expr: &Expr,
-    frames: Vec<EvalFrame>,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let mut out = Vec::new();
-    for frame in frames {
-        match evaluate_stage_preserving_partial(expr, frame, context) {
-            Ok(frames) => out.extend(frames),
-            Err(PartialEvaluation { partial, error }) => {
-                out.extend(partial);
-                return Err(PartialEvaluation {
-                    partial: out,
-                    error,
-                });
+/// Runs a user function's body. A call the body makes in tail position (see
+/// `stream_query_tail`) comes back here and runs in this loop instead of on a
+/// new stack frame, as jq's tail calls do, so tail recursion has no depth
+/// limit.
+fn stream_function_body(
+    mut body: Rc<Query>,
+    mut input: Value,
+    mut bindings: Bindings,
+    mut context: EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    loop {
+        match stream_query_tail(&body, input, &bindings, &context, emit)? {
+            TailFlow::Done(flow) => return Ok(flow),
+            TailFlow::Call(call) => {
+                let TailCall {
+                    body: next_body,
+                    bindings: next_bindings,
+                    context: next_context,
+                    input: next_input,
+                } = *call;
+                body = next_body;
+                bindings = next_bindings;
+                context = next_context;
+                input = next_input;
             }
         }
     }
-    Ok(out)
 }
 
-fn apply_stage_catching_label(
-    expr: &Expr,
-    frames: Vec<EvalFrame>,
+/// A user-function call in tail position: nothing in the calling body runs
+/// after it, so the caller's `stream_function_body` loop can run it next.
+struct TailCall {
+    body: Rc<Query>,
+    bindings: Bindings,
+    context: EvaluationContext,
+    input: Value,
+}
+
+enum TailFlow {
+    Done(Flow),
+    Call(Box<TailCall>),
+}
+
+/// `stream_query` for a function body, following only positions where nothing
+/// runs afterwards: the last stage of the last pipeline, through `if` branches
+/// and parenthesized queries. Earlier stages and conditions are evaluated
+/// first when they yield at most one value; anything else falls back to the
+/// ordinary evaluator, which never produces a `TailCall`.
+fn stream_query_tail(
+    query: &Query,
+    input: Value,
+    bindings: &Bindings,
     context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    let mut out = Vec::new();
-    for frame in frames {
-        match evaluate_stage_catching_label(expr, frame, context, catch_label)? {
-            LabelFlow::Continue(frames) => out.extend(frames),
-            LabelFlow::Break(frames) => {
-                out.extend(frames);
-                return Ok(LabelFlow::Break(out));
-            }
+    emit: &mut Emit<'_>,
+) -> Result<TailFlow, AqError> {
+    let scope = prepare_query_scope(query, bindings, context);
+    let (bindings, context) = match &scope {
+        Some(scope) => (&scope.bindings, &scope.context),
+        None => (bindings, context),
+    };
+    let Some((last, rest)) = query.outputs.split_last() else {
+        return Ok(TailFlow::Done(Flow::Continue));
+    };
+    for pipeline in rest {
+        if stream_stages(&pipeline.stages, input.clone(), bindings, context, emit)? == Flow::Stop {
+            return Ok(TailFlow::Done(Flow::Stop));
         }
     }
-    Ok(LabelFlow::Continue(out))
+    stream_stages_tail(&last.stages, input, bindings, context, emit)
 }
 
-fn evaluate_binding_alternatives_catching_label(
-    expr: &Expr,
-    patterns: &[BindingPattern],
-    suffix: &[Expr],
-    frame: EvalFrame,
+fn stream_stages_tail(
+    stages: &[Expr],
+    mut input: Value,
+    bindings: &Bindings,
     context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    let bound_values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-    let variables = binding_alternative_variables(patterns);
-    let mut base_bindings = frame.bindings.clone();
-    for name in &variables {
-        base_bindings.insert_value(name.clone(), Value::Null);
+    emit: &mut Emit<'_>,
+) -> Result<TailFlow, AqError> {
+    let Some((last, prefix)) = stages.split_last() else {
+        return emit(input).map(TailFlow::Done);
+    };
+    let mut bound: Option<Bindings> = None;
+    for (index, stage) in prefix.iter().enumerate() {
+        let current = bound.as_ref().unwrap_or(bindings);
+        let (expr, pattern) = match stage {
+            Expr::Bind { expr, pattern } => (expr.as_ref(), Some(pattern)),
+            other => (other, None),
+        };
+        if !yields_at_most_one(expr, current) {
+            return stream_stages(&stages[index..], input, current, context, emit)
+                .map(TailFlow::Done);
+        }
+        let mut values = evaluate_expr(expr, &input, current, context)?.into_iter();
+        let Some(value) = values.next() else {
+            return Ok(TailFlow::Done(Flow::Continue));
+        };
+        match pattern {
+            Some(pattern) => {
+                let mut next = current.clone();
+                bind_pattern(pattern, &value, &mut next, context)?;
+                bound = Some(next);
+            }
+            None => input = value,
+        }
     }
-    let mut out = Vec::new();
+    let bindings = bound.as_ref().unwrap_or(bindings);
+    stream_expr_tail(last, input, bindings, context, emit)
+}
 
-    for bound_value in bound_values {
-        let mut last_error = None;
-        let mut succeeded = false;
-
-        for pattern in patterns {
-            let mut bindings = base_bindings.clone();
-
-            match bind_pattern(pattern, &bound_value, &mut bindings, context) {
-                Ok(()) => match evaluate_stages_catching_label(
-                    suffix,
-                    vec![EvalFrame {
-                        value: frame.value.clone(),
-                        bindings,
-                    }],
-                    context,
-                    catch_label,
-                ) {
-                    Ok(LabelFlow::Continue(frames)) => {
-                        out.extend(frames);
-                        succeeded = true;
-                        break;
-                    }
-                    Ok(LabelFlow::Break(frames)) => {
-                        out.extend(frames);
-                        return Ok(LabelFlow::Break(out));
-                    }
-                    Err(error) => {
-                        last_error = Some(error);
-                    }
-                },
-                Err(error) => {
-                    last_error = Some(error);
+fn stream_expr_tail(
+    expr: &Expr,
+    input: Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<TailFlow, AqError> {
+    match expr {
+        Expr::FunctionCall { name, args } => {
+            let (body, call_bindings, call_context) =
+                function_call_frame(name, args, bindings, context)?;
+            match body {
+                CallBody::User(body) => Ok(TailFlow::Call(Box::new(TailCall {
+                    body,
+                    bindings: call_bindings,
+                    context: call_context,
+                    input,
+                }))),
+                CallBody::Arg(query) => {
+                    context.ensure_stack_headroom()?;
+                    stream_query(query, &input, &call_bindings, &call_context, emit)
+                        .map(TailFlow::Done)
                 }
             }
         }
-
-        if !succeeded {
-            return Err(last_error.unwrap_or_else(|| {
-                AqError::Query(
-                    "internal error: binding alternative produced no outcome".to_string(),
-                )
-            }));
-        }
-    }
-    Ok(LabelFlow::Continue(out))
-}
-
-fn evaluate_stage(
-    expr: &Expr,
-    frame: EvalFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    match expr {
-        Expr::Bind { expr, pattern } => evaluate_binding(expr, pattern, frame, context),
-        Expr::BindingAlt { .. } => Err(AqError::Query(
-            "internal error: binding alternative reached direct stage evaluator".to_string(),
-        )),
-        Expr::Assign { path, op, value } => {
-            let bindings = frame.bindings.clone();
-            let values =
-                evaluate_assign_owned(path, *op, value, frame.value, &frame.bindings, context)?;
-            Ok(values
-                .into_iter()
-                .map(|value| EvalFrame {
-                    value,
-                    bindings: bindings.clone(),
-                })
-                .collect())
-        }
-        _ => {
-            let bindings = frame.bindings.clone();
-            let values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-            dispose_value(frame.value);
-            Ok(values
-                .into_iter()
-                .map(|value| EvalFrame {
-                    value,
-                    bindings: bindings.clone(),
-                })
-                .collect())
-        }
-    }
-}
-
-fn evaluate_stage_preserving_partial(
-    expr: &Expr,
-    frame: EvalFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    match expr {
-        Expr::Bind { expr, pattern } => {
-            evaluate_binding_preserving_partial(expr, pattern, frame, context)
-        }
-        Expr::BindingAlt { .. } => Err(PartialEvaluation {
-            partial: Vec::new(),
-            error: AqError::Query(
-                "internal error: binding alternative reached direct stage evaluator".to_string(),
-            ),
-        }),
-        Expr::Assign { path, op, value } => {
-            evaluate_assign_owned(path, *op, value, frame.value, &frame.bindings, context)
-                .map(|values| {
-                    values
-                        .into_iter()
-                        .map(|value| EvalFrame {
-                            value,
-                            bindings: frame.bindings.clone(),
-                        })
-                        .collect()
-                })
-                .map_err(|error| PartialEvaluation {
-                    partial: Vec::new(),
-                    error,
-                })
-        }
-        _ => evaluate_expr(expr, &frame.value, &frame.bindings, context)
-            .map(|values| {
-                values
+        Expr::Subquery(query) => stream_query_tail(query, input, bindings, context, emit),
+        Expr::If {
+            branches,
+            else_branch,
+        } if branches
+            .iter()
+            .all(|(condition, _)| query_yields_at_most_one(condition, bindings)) =>
+        {
+            for (condition, branch) in branches {
+                let Some(value) = evaluate_query(condition, &input, bindings, context)?
                     .into_iter()
-                    .map(|value| EvalFrame {
-                        value,
-                        bindings: frame.bindings.clone(),
-                    })
-                    .collect()
-            })
-            .map_err(|error| PartialEvaluation {
-                partial: Vec::new(),
-                error,
-            }),
-    }
-}
-
-fn evaluate_stage_catching_label(
-    expr: &Expr,
-    frame: EvalFrame,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    match expr {
-        Expr::Bind { expr, pattern } => {
-            evaluate_binding_catching_label(expr, pattern, frame, context, catch_label)
-        }
-        Expr::BindingAlt { .. } => Err(AqError::Query(
-            "internal error: binding alternative reached direct stage evaluator".to_string(),
-        )),
-        _ => match evaluate_expr_catching_label(
-            expr,
-            &frame.value,
-            &frame.bindings,
-            context,
-            catch_label,
-        ) {
-            Ok(LabelFlow::Continue(values)) => Ok(LabelFlow::Continue(
-                values
-                    .into_iter()
-                    .map(|value| EvalFrame {
-                        value,
-                        bindings: frame.bindings.clone(),
-                    })
-                    .collect(),
-            )),
-            Ok(LabelFlow::Break(values)) => Ok(LabelFlow::Break(
-                values
-                    .into_iter()
-                    .map(|value| EvalFrame {
-                        value,
-                        bindings: frame.bindings.clone(),
-                    })
-                    .collect(),
-            )),
-            Err(AqError::BreakLabel(name)) if name == catch_label => {
-                Ok(LabelFlow::Break(Vec::new()))
+                    .next()
+                else {
+                    return Ok(TailFlow::Done(Flow::Continue));
+                };
+                if is_truthy(&value) {
+                    return stream_query_tail(branch, input, bindings, context, emit);
+                }
             }
-            Err(error) => Err(error),
+            stream_query_tail(else_branch, input, bindings, context, emit)
+        }
+        other => stream_expr(other, &input, bindings, context, emit).map(TailFlow::Done),
+    }
+}
+
+/// Whether `expr` yields at most one value, judged from its shape alone. It
+/// is conservative: `false` only means "maybe more".
+fn yields_at_most_one(expr: &Expr, bindings: &Bindings) -> bool {
+    match expr {
+        Expr::Literal(_) | Expr::Variable(_) | Expr::Array(_) => true,
+        Expr::Path(path) => path.segments.iter().all(|segment| match segment {
+            Segment::Field { .. } | Segment::Index { .. } | Segment::Slice { .. } => true,
+            Segment::Lookup { expr, .. } => yields_at_most_one(expr, bindings),
+            Segment::Iterate { .. } => false,
+        }),
+        Expr::Object(fields) => fields.iter().all(|(key, value)| {
+            matches!(key, ObjectKey::Static(_)) && yields_at_most_one(value, bindings)
+        }),
+        Expr::Unary { expr, .. } => yields_at_most_one(expr, bindings),
+        Expr::Binary {
+            left, op, right, ..
+        } => {
+            *op != BinaryOp::Alt
+                && yields_at_most_one(left, bindings)
+                && yields_at_most_one(right, bindings)
+        }
+        Expr::Subquery(query) => query_yields_at_most_one(query, bindings),
+        // A parameter such as `$n` desugars to a call of its argument closure.
+        Expr::FunctionCall { name, args } if args.is_empty() => {
+            match bindings.functions.lookup(name, 0) {
+                Some(FunctionBinding::Arg {
+                    args,
+                    index,
+                    captured_values,
+                    captured_scope,
+                }) => args.get(*index).is_some_and(|query| {
+                    let scope =
+                        Bindings::with_values(captured_values.clone(), Rc::clone(captured_scope));
+                    query_yields_at_most_one(query, &scope)
+                }),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn query_yields_at_most_one(query: &Query, bindings: &Bindings) -> bool {
+    query.functions.is_empty()
+        && query.imported_values.is_empty()
+        && matches!(query.outputs.as_slice(), [pipeline]
+            if pipeline.stages.iter().all(|stage| yields_at_most_one(stage, bindings)))
+}
+
+/// What a call runs: a user function's body, or the caller's argument query
+/// for a closure parameter.
+enum CallBody<'a> {
+    User(Rc<Query>),
+    Arg(&'a Query),
+}
+
+impl CallBody<'_> {
+    fn query(&self) -> &Query {
+        match self {
+            CallBody::User(body) => body,
+            CallBody::Arg(query) => query,
+        }
+    }
+}
+
+/// Resolves a function call to its body and the scope it runs in. Kept out of
+/// `stream_function_call` so the recursive evaluation path stays small.
+#[inline(never)]
+fn function_call_frame<'a>(
+    name: &str,
+    args: &Rc<[Query]>,
+    bindings: &'a Bindings,
+    context: &EvaluationContext,
+) -> Result<(CallBody<'a>, Bindings, EvaluationContext), AqError> {
+    let not_defined = || AqError::Query(format!("{name}/{} is not defined", args.len()));
+    match bindings.functions.lookup(name, args.len()) {
+        None => Err(not_defined()),
+        Some(FunctionBinding::Arg {
+            args: arg_queries,
+            index,
+            captured_values,
+            captured_scope,
+        }) => {
+            if !args.is_empty() {
+                return Err(not_defined());
+            }
+            let query = arg_queries.get(*index).ok_or_else(not_defined)?;
+            Ok((
+                CallBody::Arg(query),
+                Bindings::with_values(captured_values.clone(), Rc::clone(captured_scope)),
+                context.with_functions(Rc::clone(captured_scope)),
+            ))
+        }
+        Some(FunctionBinding::User {
+            params,
+            body,
+            captured_values,
+            captured_scope,
+        }) => {
+            let captured_scope = captured_scope.upgrade().ok_or_else(|| {
+                AqError::Query("internal error: function scope is no longer available".to_string())
+            })?;
+            let mut call_scope = captured_scope;
+            for (index, param) in params.iter().enumerate().take(args.len()) {
+                let mut functions = IndexMap::default();
+                functions.insert(
+                    FunctionKey {
+                        name: param.clone(),
+                        arity: 0,
+                    },
+                    FunctionBinding::Arg {
+                        args: Rc::clone(args),
+                        index,
+                        captured_values: bindings.values.clone(),
+                        captured_scope: Rc::clone(&bindings.functions),
+                    },
+                );
+                call_scope = Rc::new(FunctionScope {
+                    parent: Some(call_scope),
+                    bindings: functions,
+                });
+            }
+            Ok((
+                CallBody::User(Rc::clone(body)),
+                Bindings::with_values(captured_values.clone(), Rc::clone(&call_scope)),
+                context.with_functions(call_scope),
+            ))
+        }
+    }
+}
+
+#[inline(never)]
+fn stream_if_chain(
+    branches: &[(Query, Query)],
+    else_branch: &Query,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let Some(((condition, branch), rest)) = branches.split_first() else {
+        return stream_query(else_branch, input, bindings, context, emit);
+    };
+    stream_query(condition, input, bindings, context, &mut |value| {
+        if is_truthy(&value) {
+            stream_query(branch, input, bindings, context, emit)
+        } else {
+            stream_if_chain(rest, else_branch, input, bindings, context, emit)
+        }
+    })
+}
+
+#[inline(never)]
+fn stream_try(
+    body: &Expr,
+    catch: Option<&Expr>,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    match stream_guarded(emit, |emit| {
+        stream_expr(body, input, bindings, context, emit)
+    })? {
+        Ok(flow) => Ok(flow),
+        Err(error) if error.is_uncatchable() => Err(error),
+        Err(error) => match catch {
+            Some(catch) => stream_expr(catch, &error.into_catch_value(), bindings, context, emit),
+            None => Ok(Flow::Continue),
         },
     }
 }
 
-fn evaluate_binding(
-    expr: &Expr,
-    pattern: &BindingPattern,
-    frame: EvalFrame,
+#[inline(never)]
+fn stream_alt(
+    left: &Expr,
+    right: &Expr,
+    input: &Value,
+    bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, AqError> {
-    let bound_values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-    let mut out = Vec::with_capacity(bound_values.len());
-    for bound_value in bound_values {
-        let mut bindings = frame.bindings.clone();
-        bind_pattern(pattern, &bound_value, &mut bindings, context)?;
-        out.push(EvalFrame {
-            value: frame.value.clone(),
-            bindings,
-        });
-    }
-    Ok(out)
-}
-
-fn evaluate_binding_preserving_partial(
-    expr: &Expr,
-    pattern: &BindingPattern,
-    frame: EvalFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<EvalFrame>, PartialEvaluation<Vec<EvalFrame>>> {
-    let bound_values =
-        evaluate_expr(expr, &frame.value, &frame.bindings, context).map_err(|error| {
-            PartialEvaluation {
-                partial: Vec::new(),
-                error,
-            }
-        })?;
-    let mut out = Vec::with_capacity(bound_values.len());
-    for bound_value in bound_values {
-        let mut bindings = frame.bindings.clone();
-        if let Err(error) = bind_pattern(pattern, &bound_value, &mut bindings, context) {
-            return Err(PartialEvaluation {
-                partial: out,
-                error,
-            });
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if let Some(left_value) = direct_single_value_expr_value(left, input, bindings) {
+        if is_truthy(&left_value) {
+            return emit(left_value);
         }
-        out.push(EvalFrame {
-            value: frame.value.clone(),
-            bindings,
-        });
+        return stream_expr(right, input, bindings, context, emit);
     }
-    Ok(out)
-}
-
-fn evaluate_binding_catching_label(
-    expr: &Expr,
-    pattern: &BindingPattern,
-    frame: EvalFrame,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<EvalFrame>>, AqError> {
-    match evaluate_expr_catching_label(expr, &frame.value, &frame.bindings, context, catch_label) {
-        Ok(LabelFlow::Continue(bound_values)) => {
-            let mut out = Vec::with_capacity(bound_values.len());
-            for bound_value in bound_values {
-                let mut bindings = frame.bindings.clone();
-                bind_pattern(pattern, &bound_value, &mut bindings, context)?;
-                out.push(EvalFrame {
-                    value: frame.value.clone(),
-                    bindings,
-                });
-            }
-            Ok(LabelFlow::Continue(out))
+    let mut any_truthy = false;
+    let flow = stream_expr(left, input, bindings, context, &mut |value| {
+        if is_truthy(&value) {
+            any_truthy = true;
+            emit(value)
+        } else {
+            Ok(Flow::Continue)
         }
-        Ok(LabelFlow::Break(_)) => Ok(LabelFlow::Break(Vec::new())),
-        Err(AqError::BreakLabel(name)) if name == catch_label => Ok(LabelFlow::Break(Vec::new())),
-        Err(error) => Err(error),
+    })?;
+    if any_truthy {
+        Ok(flow)
+    } else {
+        stream_expr(right, input, bindings, context, emit)
     }
 }
 
@@ -4610,322 +3640,476 @@ fn evaluate_reduce(
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
-    if let Some(values) = try_evaluate_sparse_array_reduce_assignment(
-        source, pattern, init, update, input, bindings, context,
-    )? {
-        return Ok(values);
+    let mut out = Vec::new();
+    for initial in evaluate_query(init, input, bindings, context)? {
+        let mut state = Some(initial);
+        stream_query(source, input, bindings, context, &mut |item| {
+            let mut item_bindings = bindings.clone();
+            bind_pattern(pattern, &item, &mut item_bindings, context)?;
+            let current = state.take().unwrap_or(Value::Null);
+            // jq keeps the last output of the update; an empty update yields null.
+            let mut last = None;
+            stream_query_owned(update, current, &item_bindings, context, &mut |value| {
+                last = Some(value);
+                Ok(Flow::Continue)
+            })?;
+            state = last;
+            Ok(Flow::Continue)
+        })?;
+        out.push(state.unwrap_or(Value::Null));
     }
-    if let Some(values) = try_evaluate_direct_iter_reduce_add(
-        source, pattern, init, update, input, bindings, context,
-    )? {
-        return Ok(values);
-    }
+    Ok(out)
+}
 
-    let mut accumulators = evaluate_query(init, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-
-    if query_wraps_input_in_singleton_array(update) {
-        if matches!(pattern, BindingPattern::Variable(_)) {
-            if let Some(iterations) =
-                direct_range_iteration_count(source, input, bindings, context)?
+#[inline(never)]
+fn stream_foreach(
+    spec: &ForeachSpec<'_>,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let extract_is_identity = query_is_identity(spec.extract);
+    let update_direct_stage = direct_stage_expr(spec.update);
+    for initial in evaluate_query(spec.init, input, bindings, context)? {
+        let mut state = Some(initial);
+        let flow = stream_query(spec.source, input, bindings, context, &mut |item| {
+            let mut item_bindings = bindings.clone();
+            bind_pattern(spec.pattern, &item, &mut item_bindings, context)?;
+            let current = state.take().unwrap_or(Value::Null);
+            if let Some(updated) = update_direct_stage
+                .and_then(|stage| direct_single_value_expr_value(stage, &current, &item_bindings))
             {
-                for _ in 0..iterations {
-                    accumulators = accumulators
-                        .into_iter()
-                        .map(|accumulator| Value::Array(vec![accumulator]))
-                        .collect();
-                }
-                return Ok(accumulators);
+                let flow = if extract_is_identity {
+                    emit(updated.clone())?
+                } else {
+                    stream_query(spec.extract, &updated, &item_bindings, context, emit)?
+                };
+                state = Some(updated);
+                return Ok(flow);
             }
-        }
-
-        let items = evaluate_query(source, input, bindings, context)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        for item in items {
-            let mut iteration_bindings = bindings.clone();
-            bind_pattern(pattern, &item, &mut iteration_bindings, context)?;
-            let mut next = Vec::with_capacity(accumulators.len());
-            for accumulator in accumulators {
-                next.push(Value::Array(vec![accumulator]));
-            }
-            accumulators = next;
-        }
-        return Ok(accumulators);
-    }
-
-    let items = evaluate_query(source, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    for item in items {
-        let mut iteration_bindings = bindings.clone();
-        bind_pattern(pattern, &item, &mut iteration_bindings, context)?;
-        let mut next = Vec::new();
-        for accumulator in accumulators {
-            next.extend(
-                evaluate_query_owned(update, accumulator, &iteration_bindings, context)?
-                    .into_iter()
-                    .map(|frame| frame.value),
-            );
-        }
-        accumulators = next;
-    }
-
-    Ok(accumulators)
-}
-
-fn try_evaluate_direct_iter_reduce_add(
-    source: &Query,
-    pattern: &BindingPattern,
-    init: &Query,
-    update: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Option<Vec<Value>>, AqError> {
-    if !query_is_direct_iterate(source) {
-        return Ok(None);
-    }
-
-    let BindingPattern::Variable(binding_name) = pattern else {
-        return Ok(None);
-    };
-    let Some(update_expr) = direct_stage_expr(update) else {
-        return Ok(None);
-    };
-    let Some(operand_order) = reduce_add_binding_order(update_expr, binding_name) else {
-        return Ok(None);
-    };
-
-    let mut accumulators = evaluate_query(init, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    if accumulators.is_empty() {
-        return Ok(Some(Vec::new()));
-    }
-
-    if let Some(values) = try_reduce_add_integer_inputs_fast_path(input, &accumulators)? {
-        return Ok(Some(
-            values.into_iter().map(Value::Integer).collect::<Vec<_>>(),
-        ));
-    }
-
-    let items = iterate_input_values(input)?;
-    for item in items {
-        for accumulator in &mut accumulators {
-            let next = match operand_order {
-                ReduceAddBindingOrder::Right => value_add(accumulator, &item)?,
-                ReduceAddBindingOrder::Left => value_add(&item, accumulator)?,
-            };
-            *accumulator = next;
+            // Every update output is extracted, but only the last one becomes
+            // the next state; an empty update resets the state to null.
+            let mut last = None;
+            let flow = stream_query_owned(
+                spec.update,
+                current,
+                &item_bindings,
+                context,
+                &mut |updated| {
+                    let flow = if extract_is_identity {
+                        emit(updated.clone())?
+                    } else {
+                        stream_query(spec.extract, &updated, &item_bindings, context, emit)?
+                    };
+                    last = Some(updated);
+                    Ok(flow)
+                },
+            )?;
+            state = last;
+            Ok(flow)
+        })?;
+        if flow == Flow::Stop {
+            return Ok(Flow::Stop);
         }
     }
-    Ok(Some(accumulators))
+    Ok(Flow::Continue)
 }
 
-fn try_reduce_add_integer_inputs_fast_path(
-    input: &Value,
-    accumulators: &[Value],
-) -> Result<Option<Vec<i64>>, AqError> {
-    let items = match input.untagged() {
-        Value::Array(values) => values,
-        Value::Object(values) => {
-            return try_reduce_add_integer_values_fast_path(values.values(), accumulators)
-        }
-        _ => return Ok(None),
-    };
-    try_reduce_add_integer_values_fast_path(items.iter(), accumulators)
-}
-
-fn try_reduce_add_integer_values_fast_path<'a>(
-    items: impl IntoIterator<Item = &'a Value>,
-    accumulators: &[Value],
-) -> Result<Option<Vec<i64>>, AqError> {
-    let mut totals = Vec::with_capacity(accumulators.len());
-    for accumulator in accumulators {
-        let Value::Integer(value) = accumulator.untagged() else {
-            return Ok(None);
-        };
-        if !integer_is_safe_in_f64(*value) {
-            return Ok(None);
-        }
-        totals.push(*value);
-    }
-
-    for item in items {
-        let Value::Integer(value) = item.untagged() else {
-            return Ok(None);
-        };
-        if !integer_is_safe_in_f64(*value) {
-            return Ok(None);
-        }
-        for total in &mut totals {
-            *total = total
-                .checked_add(*value)
-                .ok_or_else(|| AqError::Query("integer addition overflow".to_string()))?;
-        }
-    }
-
-    Ok(Some(totals))
-}
-
-fn query_is_direct_iterate(query: &Query) -> bool {
-    matches!(
-        direct_stage_expr(query),
-        Some(Expr::Path(PathExpr { segments }))
-            if matches!(segments.as_slice(), [Segment::Iterate { optional: false }])
-    )
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ReduceAddBindingOrder {
-    Left,
-    Right,
-}
-
-fn reduce_add_binding_order(expr: &Expr, binding_name: &str) -> Option<ReduceAddBindingOrder> {
-    let Expr::Binary { left, op, right } = expr else {
-        return None;
-    };
-    if *op != BinaryOp::Add {
-        return None;
-    }
-    if expr_is_identity_path(left)
-        && matches!(right.as_ref(), Expr::Variable(name) if name == binding_name)
-    {
-        return Some(ReduceAddBindingOrder::Right);
-    }
-    if expr_is_identity_path(right)
-        && matches!(left.as_ref(), Expr::Variable(name) if name == binding_name)
-    {
-        return Some(ReduceAddBindingOrder::Left);
-    }
-    None
-}
-
-fn try_evaluate_sparse_array_reduce_assignment(
-    source: &Query,
-    pattern: &BindingPattern,
-    init: &Query,
-    update: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Option<Vec<Value>>, AqError> {
-    if sparse_array_reduce_assignment_binding_name(pattern, init, update, input, bindings, context)?
-        .is_none()
-    {
-        return Ok(None);
-    }
-
-    let Some(indexes) = direct_range_exact_integer_values(source, input, bindings, context)? else {
-        return Ok(None);
-    };
-    let value = sparse_array_from_indexes(&indexes)?;
-    Ok(Some(vec![value]))
-}
-
-fn sparse_array_reduce_assignment_binding_name<'a>(
-    pattern: &'a BindingPattern,
-    init: &Query,
-    update: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Option<&'a str>, AqError> {
-    let init_values = evaluate_query(init, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    let [Value::Array(initial)] = init_values.as_slice() else {
-        return Ok(None);
-    };
-    if !initial.is_empty() {
-        return Ok(None);
-    }
-
-    let BindingPattern::Variable(name) = pattern else {
-        return Ok(None);
-    };
-    if !update_is_sparse_array_reduce_assignment(update, name) {
-        return Ok(None);
-    }
-    Ok(Some(name.as_str()))
-}
-
-fn update_is_sparse_array_reduce_assignment(update: &Query, binding_name: &str) -> bool {
-    let Some(Expr::Assign { path, op, value }) = direct_stage_expr(update) else {
-        return false;
-    };
-    if *op != AssignOp::Set {
-        return false;
-    }
-    if !matches!(value.as_ref(), Expr::Variable(name) if name == binding_name) {
-        return false;
-    }
-    path_is_single_lookup_variable(path, binding_name)
-}
-
-fn path_is_single_lookup_variable(path: &Query, binding_name: &str) -> bool {
-    matches!(
-        direct_stage_expr(path),
-        Some(Expr::Path(PathExpr { segments }))
-            if matches!(
-                segments.as_slice(),
-                [Segment::Lookup { expr, optional: false }]
-                    if expr_is_variable_lookup(expr, binding_name)
-            )
-    )
-}
-
-fn expr_is_variable_lookup(expr: &Expr, binding_name: &str) -> bool {
-    match expr {
-        Expr::Variable(name) => name == binding_name,
-        Expr::Subquery(query) => matches!(
-            direct_stage_expr(query),
-            Some(Expr::Variable(name)) if name == binding_name
-        ),
-        _ => false,
-    }
-}
-
-fn direct_range_exact_integer_values(
+/// Streams the first `limit` outputs of `query`, reporting `Stop` only when
+/// the downstream consumer asked for it.
+#[inline(never)]
+fn stream_limit(
+    limit: usize,
     query: &Query,
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Option<Vec<i64>>, AqError> {
-    let Some(Expr::Builtin(BuiltinExpr::Range(args))) = direct_stage_expr(query) else {
-        return Ok(None);
-    };
-
-    let mut values = Vec::with_capacity(args.len());
-    for arg in args {
-        let outputs = evaluate_query(arg, input, bindings, context)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        let [value] = outputs.as_slice() else {
-            return Ok(None);
-        };
-        let Some(integer) = exact_integer_value(value) else {
-            return Ok(None);
-        };
-        values.push(integer);
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if limit == 0 {
+        return Ok(Flow::Continue);
     }
+    let mut seen = 0usize;
+    let mut downstream = Flow::Continue;
+    stream_query(query, input, bindings, context, &mut |value| {
+        seen += 1;
+        downstream = emit(value)?;
+        Ok(if downstream == Flow::Stop || seen >= limit {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
+    })?;
+    Ok(downstream)
+}
 
-    let range = match values.as_slice() {
-        [end] => exact_integer_range_values(0, *end, 1),
-        [start, end] => exact_integer_range_values(*start, *end, 1),
-        [start, end, step] => exact_integer_range_values(*start, *end, *step),
+#[inline(never)]
+fn stream_builtin(
+    builtin: &BuiltinExpr,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    match builtin {
+        BuiltinExpr::Empty => Ok(Flow::Continue),
+        BuiltinExpr::Inputs => {
+            while let Some(value) = context.pop_next_input()? {
+                if emit(value)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::Select(predicate) => {
+            if let Some(result) = simple_truthy_expr(predicate, input) {
+                return if result? {
+                    emit(input.clone())
+                } else {
+                    Ok(Flow::Continue)
+                };
+            }
+            stream_expr(predicate, input, bindings, context, &mut |value| {
+                if is_truthy(&value) {
+                    emit(input.clone())
+                } else {
+                    Ok(Flow::Continue)
+                }
+            })
+        }
+        BuiltinExpr::FirstQuery(query) => stream_limit(1, query, input, bindings, context, emit),
+        BuiltinExpr::LastQuery(query) => {
+            match evaluate_query_last(query, input, bindings, context)? {
+                Some(value) => emit(value),
+                None => Ok(Flow::Continue),
+            }
+        }
+        BuiltinExpr::Limit { count, expr } => {
+            for limit in evaluate_limit_counts(count, input, bindings, context)? {
+                if stream_limit(limit, expr, input, bindings, context, emit)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::SkipQuery { count, expr } => {
+            for skip in evaluate_nonnegative_count_query("skip", count, input, bindings, context)? {
+                let mut seen = 0usize;
+                let flow = stream_query(expr, input, bindings, context, &mut |value| {
+                    if seen < skip {
+                        seen += 1;
+                        Ok(Flow::Continue)
+                    } else {
+                        emit(value)
+                    }
+                })?;
+                if flow == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::Nth { indexes, expr } => {
+            for index in evaluate_query(indexes, input, bindings, context)? {
+                let index = nth_index_of(index)?;
+                let mut seen = 0usize;
+                let mut found = None;
+                stream_query(expr, input, bindings, context, &mut |value| {
+                    if seen == index {
+                        found = Some(value);
+                        return Ok(Flow::Stop);
+                    }
+                    seen += 1;
+                    Ok(Flow::Continue)
+                })?;
+                if let Some(value) = found {
+                    if emit(value)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::IsEmpty(expr) => {
+            let mut empty = true;
+            stream_expr(expr, input, bindings, context, &mut |_| {
+                empty = false;
+                Ok(Flow::Stop)
+            })?;
+            emit(Value::Bool(empty))
+        }
+        BuiltinExpr::AnyFrom { source, predicate } => emit(Value::Bool(evaluate_query_predicate(
+            source, predicate, input, bindings, context, true,
+        )?)),
+        BuiltinExpr::AllFrom { source, predicate } => emit(Value::Bool(evaluate_query_predicate(
+            source, predicate, input, bindings, context, false,
+        )?)),
+        BuiltinExpr::Range(args) => stream_range(args, input, bindings, context, emit),
+        BuiltinExpr::Repeat(query) => loop {
+            if stream_query(query, input, bindings, context, emit)? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+        },
+        BuiltinExpr::Recurse { query, condition } => stream_recurse(
+            query.as_deref(),
+            condition.as_deref(),
+            input,
+            bindings,
+            context,
+            emit,
+        ),
+        BuiltinExpr::While { condition, update } => {
+            let mut pending = vec![input.clone()];
+            while let Some(current) = pending.pop() {
+                if !query_is_truthy(condition, &current, bindings, context)? {
+                    continue;
+                }
+                if emit(current.clone())? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+                let next = evaluate_query_owned(update, current, bindings, context)?;
+                pending.extend(next.into_iter().rev());
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::Until { condition, next } => {
+            let mut pending = vec![input.clone()];
+            while let Some(current) = pending.pop() {
+                if query_is_truthy(condition, &current, bindings, context)? {
+                    if emit(current)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                    continue;
+                }
+                let next_values = evaluate_query_owned(next, current, bindings, context)?;
+                pending.extend(next_values.into_iter().rev());
+            }
+            Ok(Flow::Continue)
+        }
+        _ => emit_values(evaluate_builtin(builtin, input, bindings, context)?, emit),
+    }
+}
+
+/// `recurse(f)` and `recurse(f; cond)`: depth-first with an explicit stack so
+/// unbounded recursion such as `recurse(. + 1)` stays lazy and stack-safe.
+#[inline(never)]
+fn stream_recurse(
+    query: Option<&Query>,
+    condition: Option<&Query>,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    let mut pending = vec![input.clone()];
+    while let Some(current) = pending.pop() {
+        let mut children = match query {
+            Some(query) => {
+                if emit(current.clone())? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+                evaluate_query_owned(query, current, bindings, context)?
+            }
+            None => {
+                let children = recurse_children_of(&current);
+                if emit(current)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+                children
+            }
+        };
+        if let Some(condition) = condition {
+            let mut kept = Vec::with_capacity(children.len());
+            for child in children {
+                if query_is_truthy(condition, &child, bindings, context)? {
+                    kept.push(child);
+                }
+            }
+            children = kept;
+        }
+        pending.extend(children.into_iter().rev());
+    }
+    Ok(Flow::Continue)
+}
+
+#[inline(never)]
+fn stream_range(
+    args: &[Query],
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if let Some(values) = direct_single_range_bounds(args, input, bindings) {
+        let (start, end, step) = values?;
+        return stream_range_values(&start, &end, &step, emit);
+    }
+    let values = args
+        .iter()
+        .map(|arg| evaluate_range_bounds(arg, input, bindings, context))
+        .collect::<Result<Vec<_>, _>>()?;
+    let one = Value::Integer(1);
+    let zero = Value::Integer(0);
+    match values.as_slice() {
+        [ends] => {
+            for end in ends {
+                if stream_range_values(&zero, end, &one, emit)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+        }
+        [starts, ends] => {
+            for start in starts {
+                for end in ends {
+                    if stream_range_values(start, end, &one, emit)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+            }
+        }
+        [starts, ends, steps] => {
+            for start in starts {
+                for end in ends {
+                    for step in steps {
+                        if stream_range_values(start, end, step, emit)? == Flow::Stop {
+                            return Ok(Flow::Stop);
+                        }
+                    }
+                }
+            }
+        }
         _ => return Err(AqError::Query("range expects 1 to 3 arguments".to_string())),
+    }
+    Ok(Flow::Continue)
+}
+
+type RangeBounds = (Value, Value, Value);
+
+/// Eager `range` over literal or variable integer bounds, skipping the
+/// per-value sink calls of `stream_range`.
+fn direct_integer_range_values(
+    args: &[Query],
+    input: &Value,
+    bindings: &Bindings,
+) -> Option<Result<Vec<Value>, AqError>> {
+    let (start, end, step) = match direct_single_range_bounds(args, input, bindings)? {
+        Ok(bounds) => bounds,
+        Err(error) => return Some(Err(error)),
     };
-    Ok(range)
+    let (start, end, step) = (
+        exact_integer_value(&start)?,
+        exact_integer_value(&end)?,
+        exact_integer_value(&step)?,
+    );
+    let values = exact_integer_range_values(start, end, step)?;
+    Some(Ok(values.into_iter().map(Value::Integer).collect()))
+}
+
+fn direct_single_range_bounds(
+    args: &[Query],
+    input: &Value,
+    bindings: &Bindings,
+) -> Option<Result<RangeBounds, AqError>> {
+    let mut values = args
+        .iter()
+        .map(|arg| direct_single_value_query_value(arg, input, bindings))
+        .collect::<Option<Vec<_>>>()?;
+    if values
+        .iter()
+        .any(|value| numeric_to_f64_lossy(value).is_none())
+    {
+        return Some(Err(range_bounds_error()));
+    }
+    Some(match values.len() {
+        1 => Ok((Value::Integer(0), values.remove(0), Value::Integer(1))),
+        2 => {
+            let end = values.remove(1);
+            Ok((values.remove(0), end, Value::Integer(1)))
+        }
+        3 => {
+            let step = values.remove(2);
+            let end = values.remove(1);
+            Ok((values.remove(0), end, step))
+        }
+        _ => Err(AqError::Query("range expects 1 to 3 arguments".to_string())),
+    })
+}
+
+fn stream_range_values(
+    start: &Value,
+    end: &Value,
+    step: &Value,
+    emit: &mut Emit<'_>,
+) -> Result<Flow, AqError> {
+    if let (Some(start), Some(end), Some(step)) = (
+        exact_integer_value(start),
+        exact_integer_value(end),
+        exact_integer_value(step),
+    ) {
+        let mut current = start;
+        while step != 0 && ((step > 0 && current < end) || (step < 0 && current > end)) {
+            if emit(Value::Integer(current))? == Flow::Stop {
+                return Ok(Flow::Stop);
+            }
+            match current.checked_add(step) {
+                Some(next) => current = next,
+                None => return Ok(Flow::Continue),
+            }
+        }
+        return Ok(Flow::Continue);
+    }
+    let (Some(start), Some(end), Some(step)) = (
+        numeric_to_f64_lossy(start),
+        numeric_to_f64_lossy(end),
+        numeric_to_f64_lossy(step),
+    ) else {
+        return Ok(Flow::Continue);
+    };
+    let mut current = start;
+    while (step > 0.0 && current < end) || (step < 0.0 && current > end) {
+        if emit(number_value(current))? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+        current += step;
+    }
+    Ok(Flow::Continue)
+}
+
+fn rfc3339_roundtrip_of(value: &Value) -> Result<Value, AqError> {
+    let (datetime, _) = value_to_utc_datetime("strftime/1", value)?;
+    Ok(parsed_datetime_value(&datetime, 0))
+}
+
+fn evaluate_range_bounds(
+    query: &Query,
+    input: &Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+) -> Result<Vec<Value>, AqError> {
+    let values = evaluate_query(query, input, bindings, context)?;
+    if values
+        .iter()
+        .any(|value| numeric_to_f64_lossy(value).is_none())
+    {
+        return Err(range_bounds_error());
+    }
+    Ok(values)
+}
+
+fn range_bounds_error() -> AqError {
+    AqError::Query("Range bounds and step must be numeric".to_string())
+}
+
+fn pipeline_has_no_binding_stages(pipeline: &Pipeline) -> bool {
+    pipeline
+        .stages
+        .iter()
+        .all(|expr| !matches!(expr, Expr::Bind { .. } | Expr::BindingAlt { .. }))
+}
+
+fn query_has_no_binding_stages(query: &Query) -> bool {
+    query.outputs.iter().all(pipeline_has_no_binding_stages)
 }
 
 fn exact_integer_value(value: &Value) -> Option<i64> {
@@ -4964,231 +4148,8 @@ fn exact_integer_range_values(start: i64, end: i64, step: i64) -> Option<Vec<i64
     Some(out)
 }
 
-fn exact_integer_range_values_up_to(
-    start: i64,
-    end: i64,
-    step: i64,
-    limit: usize,
-) -> Option<Vec<i64>> {
-    if step == 0 || limit == 0 {
-        return Some(Vec::new());
-    }
-
-    let mut current = start;
-    let mut out = Vec::new();
-    if step > 0 {
-        while current < end && out.len() < limit {
-            out.push(current);
-            current = current.checked_add(step)?;
-        }
-    } else {
-        while current > end && out.len() < limit {
-            out.push(current);
-            current = current.checked_add(step)?;
-        }
-    }
-    Some(out)
-}
-
-fn sparse_array_from_indexes(indexes: &[i64]) -> Result<Value, AqError> {
-    let full_len = sparse_array_full_len(indexes)?;
-    let mut values = vec![Value::Null; full_len];
-    for index in indexes {
-        let resolved = validate_sparse_array_index(*index)?;
-        values[resolved] = Value::Integer(*index);
-    }
-    Ok(Value::Array(values))
-}
-
-fn sparse_array_slice_from_indexes(
-    indexes: &[i64],
-    start: Option<isize>,
-    end: Option<isize>,
-) -> Result<Value, AqError> {
-    let full_len = sparse_array_full_len(indexes)?;
-    let (start, end) = resolve_slice_bounds(start, end, full_len);
-    let mut values = vec![Value::Null; end.saturating_sub(start)];
-    for index in indexes {
-        let resolved = validate_sparse_array_index(*index)?;
-        if (start..end).contains(&resolved) {
-            values[resolved - start] = Value::Integer(*index);
-        }
-    }
-    Ok(Value::Array(values))
-}
-
-fn sparse_array_full_len(indexes: &[i64]) -> Result<usize, AqError> {
-    let mut max_index: Option<usize> = None;
-    for index in indexes {
-        let resolved = validate_sparse_array_index(*index)?;
-        max_index = Some(max_index.map_or(resolved, |current: usize| current.max(resolved)));
-    }
-    Ok(max_index.map_or(0, |index| index.saturating_add(1)))
-}
-
-fn validate_sparse_array_index(index: i64) -> Result<usize, AqError> {
-    if index < 0 {
-        return Err(AqError::Query(
-            "Out of bounds negative array index".to_string(),
-        ));
-    }
-    let resolved = usize::try_from(index)
-        .map_err(|_| AqError::Query("array index is out of range".to_string()))?;
-    if resolved > MAX_AUTO_GROW_ARRAY_INDEX {
-        return Err(AqError::Query("Array index too large".to_string()));
-    }
-    Ok(resolved)
-}
-
-fn query_is_numeric_literal(query: &Query, expected: f64) -> bool {
-    match direct_stage_expr(query) {
-        Some(expr) => {
-            expr_numeric_constant(expr).is_some_and(|value| value.total_cmp(&expected).is_eq())
-        }
-        None => false,
-    }
-}
-
 fn expr_is_identity_path(expr: &Expr) -> bool {
     matches!(expr, Expr::Path(PathExpr { segments }) if segments.is_empty())
-}
-
-fn expr_numeric_constant(expr: &Expr) -> Option<f64> {
-    match expr {
-        Expr::Literal(value) => numeric_constant_of(value),
-        Expr::Unary {
-            op: UnaryOp::Neg,
-            expr,
-        } => expr_numeric_constant(expr).map(|value| -value),
-        _ => None,
-    }
-}
-
-fn value_is_pow2_log2_round_safe(value: &Value) -> bool {
-    let Some(value) = numeric_value_in_pow2_log2_round_safe_range(value) else {
-        return false;
-    };
-    (POW2_LOG2_SAFE_MIN_EXP..=POW2_LOG2_SAFE_MAX_EXP).contains(&value)
-}
-
-fn numeric_value_in_pow2_log2_round_safe_range(value: &Value) -> Option<f64> {
-    match value.untagged() {
-        Value::Integer(value) => Some(*value as f64),
-        Value::Decimal(value) => {
-            let value = value.to_f64_lossy();
-            value.is_finite().then_some(value)
-        }
-        Value::Float(value) => value.is_finite().then_some(*value),
-        _ => None,
-    }
-}
-
-fn query_wraps_input_in_singleton_array(query: &Query) -> bool {
-    matches!(
-        query.outputs.as_slice(),
-        [Pipeline { stages }] if matches!(
-            stages.as_slice(),
-            [Expr::Array(items)] if matches!(
-                items.as_slice(),
-                [Expr::Subquery(inner)] if query_is_identity(inner)
-            )
-        )
-    )
-}
-
-fn query_collects_string_slices(query: &Query) -> Option<Vec<(Option<isize>, Option<isize>)>> {
-    if !query.functions.is_empty() || !query.imported_values.is_empty() {
-        return None;
-    }
-
-    query
-        .outputs
-        .iter()
-        .map(pipeline_string_slice)
-        .collect::<Option<Vec<_>>>()
-}
-
-fn query_is_empty_array_literal(query: &Query) -> bool {
-    matches!(direct_stage_expr(query), Some(Expr::Array(items)) if items.is_empty())
-}
-
-fn pipeline_string_slice(pipeline: &Pipeline) -> Option<(Option<isize>, Option<isize>)> {
-    let [Expr::Path(PathExpr { segments })] = pipeline.stages.as_slice() else {
-        return None;
-    };
-    let [Segment::Slice {
-        start,
-        end,
-        optional: false,
-    }] = segments.as_slice()
-    else {
-        return None;
-    };
-    Some((*start, *end))
-}
-
-fn direct_range_iteration_count(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Option<usize>, AqError> {
-    let Some(Expr::Builtin(BuiltinExpr::Range(args))) = direct_stage_expr(query) else {
-        return Ok(None);
-    };
-
-    let values = args
-        .iter()
-        .map(|arg| evaluate_query_numbers("range", arg, input, bindings, context))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut total = 0usize;
-    match values.as_slice() {
-        [ends] => {
-            for end in ends {
-                total = total.saturating_add(count_range_values(0.0, *end, 1.0));
-            }
-        }
-        [starts, ends] => {
-            for start in starts {
-                for end in ends {
-                    total = total.saturating_add(count_range_values(*start, *end, 1.0));
-                }
-            }
-        }
-        [starts, ends, steps] => {
-            for start in starts {
-                for end in ends {
-                    for step in steps {
-                        total = total.saturating_add(count_range_values(*start, *end, *step));
-                    }
-                }
-            }
-        }
-        _ => return Err(AqError::Query("range expects 1 to 3 arguments".to_string())),
-    }
-    Ok(Some(total))
-}
-
-fn count_range_values(start: f64, end: f64, step: f64) -> usize {
-    if step == 0.0 {
-        return 0;
-    }
-
-    let mut current = start;
-    let mut count = 0usize;
-    if step > 0.0 {
-        while current < end {
-            count = count.saturating_add(1);
-            current += step;
-        }
-    } else {
-        while current > end {
-            count = count.saturating_add(1);
-            current += step;
-        }
-    }
-    count
 }
 
 fn direct_stage_expr(query: &Query) -> Option<&Expr> {
@@ -5238,226 +4199,6 @@ struct ForeachSpec<'a> {
     init: &'a Query,
     update: &'a Query,
     extract: &'a Query,
-}
-
-fn evaluate_foreach(
-    spec: &ForeachSpec<'_>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let items = evaluate_query(spec.source, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    let iteration_bindings = items
-        .iter()
-        .map(|item| {
-            let mut item_bindings = bindings.clone();
-            bind_pattern(spec.pattern, item, &mut item_bindings, context)?;
-            Ok(item_bindings)
-        })
-        .collect::<Result<Vec<_>, AqError>>()?;
-    let initial_accumulators = evaluate_query(spec.init, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    let extract_is_identity = query_is_identity(spec.extract);
-    let update_direct_stage = direct_stage_expr(spec.update);
-    let extract_direct_stage = (!extract_is_identity)
-        .then(|| direct_stage_expr(spec.extract))
-        .flatten();
-    let update_uses_value_path = query_has_value_only_fast_path(spec.update);
-    let extract_uses_value_path = query_has_value_only_fast_path(spec.extract);
-    let mut outputs = Vec::new();
-
-    for initial_accumulator in initial_accumulators {
-        let mut accumulators = vec![initial_accumulator];
-        for item_bindings in &iteration_bindings {
-            let mut next = Vec::new();
-            for accumulator in accumulators {
-                if let Some(update_stage) = update_direct_stage {
-                    if let Some(updated) =
-                        direct_single_value_expr_value(update_stage, &accumulator, item_bindings)
-                    {
-                        if extract_is_identity {
-                            outputs.push(updated.clone());
-                            next.push(updated);
-                            continue;
-                        }
-
-                        if let Some(extract_stage) = extract_direct_stage {
-                            if let Some(extracted) = direct_single_value_expr_value(
-                                extract_stage,
-                                &updated,
-                                item_bindings,
-                            ) {
-                                outputs.push(extracted);
-                                next.push(updated);
-                                continue;
-                            }
-                        }
-                    }
-                }
-
-                let updated = if update_uses_value_path {
-                    evaluate_query_values(spec.update, &accumulator, item_bindings, context)?
-                } else {
-                    evaluate_query_owned(spec.update, accumulator, item_bindings, context)?
-                        .into_iter()
-                        .map(|frame| frame.value)
-                        .collect::<Vec<_>>()
-                };
-                if extract_is_identity {
-                    outputs.extend(updated.iter().cloned());
-                } else {
-                    for updated_accumulator in &updated {
-                        if extract_uses_value_path {
-                            outputs.extend(evaluate_query_values(
-                                spec.extract,
-                                updated_accumulator,
-                                item_bindings,
-                                context,
-                            )?);
-                        } else {
-                            outputs.extend(
-                                evaluate_query(
-                                    spec.extract,
-                                    updated_accumulator,
-                                    item_bindings,
-                                    context,
-                                )?
-                                .into_iter()
-                                .map(|frame| frame.value),
-                            );
-                        }
-                    }
-                }
-                next.extend(updated);
-            }
-            accumulators = next;
-        }
-    }
-
-    Ok(outputs)
-}
-
-fn evaluate_foreach_catching_label(
-    spec: &ForeachSpec<'_>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<Value>>, AqError> {
-    let items =
-        match evaluate_query_catching_label(spec.source, input, bindings, context, catch_label)? {
-            LabelFlow::Continue(frames) => frames_to_values(frames),
-            LabelFlow::Break(_) => return Ok(LabelFlow::Break(Vec::new())),
-        };
-    let initial_accumulators =
-        match evaluate_query_catching_label(spec.init, input, bindings, context, catch_label)? {
-            LabelFlow::Continue(frames) => frames_to_values(frames),
-            LabelFlow::Break(_) => return Ok(LabelFlow::Break(Vec::new())),
-        };
-    let iteration_bindings = items
-        .iter()
-        .map(|item| {
-            let mut item_bindings = bindings.clone();
-            bind_pattern(spec.pattern, item, &mut item_bindings, context)?;
-            Ok(item_bindings)
-        })
-        .collect::<Result<Vec<_>, AqError>>()?;
-    let extract_is_identity = query_is_identity(spec.extract);
-    let mut outputs = Vec::new();
-
-    for initial_accumulator in initial_accumulators {
-        let mut accumulators = vec![initial_accumulator];
-        for item_bindings in &iteration_bindings {
-            let mut next = Vec::new();
-            for accumulator in accumulators {
-                let updated = match evaluate_query_catching_label(
-                    spec.update,
-                    &accumulator,
-                    item_bindings,
-                    context,
-                    catch_label,
-                )? {
-                    LabelFlow::Continue(frames) => frames_to_values(frames),
-                    LabelFlow::Break(_) => return Ok(LabelFlow::Break(outputs)),
-                };
-                if extract_is_identity {
-                    outputs.extend(updated.iter().cloned());
-                } else {
-                    for updated_accumulator in &updated {
-                        match evaluate_query_catching_label(
-                            spec.extract,
-                            updated_accumulator,
-                            item_bindings,
-                            context,
-                            catch_label,
-                        )? {
-                            LabelFlow::Continue(frames) => outputs.extend(frames_to_values(frames)),
-                            LabelFlow::Break(frames) => {
-                                outputs.extend(frames_to_values(frames));
-                                return Ok(LabelFlow::Break(outputs));
-                            }
-                        }
-                    }
-                }
-                next.extend(updated);
-            }
-            accumulators = next;
-        }
-    }
-
-    Ok(LabelFlow::Continue(outputs))
-}
-
-fn limit_of(
-    count: &Query,
-    expr: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let limits = evaluate_limit_counts(count, input, bindings, context)?;
-    if limits.is_empty() || query_is_plain_empty(expr) {
-        return Ok(Vec::new());
-    }
-    if limits.len() > 1
-        && matches!(
-            direct_stage_expr(expr),
-            Some(Expr::Builtin(BuiltinExpr::Range(_)))
-        )
-    {
-        let Some(max_limit) = limits.iter().copied().max() else {
-            return Ok(Vec::new());
-        };
-        if max_limit == 0 {
-            return Ok(Vec::new());
-        }
-        let values = evaluate_query_up_to(expr, input, bindings, context, max_limit)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        let mut out = Vec::new();
-        for limit in limits {
-            out.extend(values.iter().take(limit).cloned());
-        }
-        return Ok(out);
-    }
-    let mut out = Vec::new();
-    for limit in limits {
-        if limit == 0 {
-            continue;
-        }
-        out.extend(
-            evaluate_query_up_to(expr, input, bindings, context, limit)?
-                .into_iter()
-                .map(|frame| frame.value),
-        );
-    }
-    Ok(out)
 }
 
 fn evaluate_nonnegative_count_arg(
@@ -5517,18 +4258,8 @@ fn evaluate_nonnegative_count_query(
 ) -> Result<Vec<usize>, AqError> {
     evaluate_query(query, input, bindings, context)?
         .into_iter()
-        .map(|frame| nonnegative_integer_count_value(name, frame.value))
+        .map(|value| nonnegative_integer_count_value(name, value))
         .collect()
-}
-
-fn literal_nonnegative_count_query_value(
-    name: &str,
-    query: &Query,
-) -> Option<Result<usize, AqError>> {
-    let Expr::Literal(value) = direct_stage_expr(query)? else {
-        return None;
-    };
-    Some(nonnegative_integer_count_value(name, value.clone()))
 }
 
 fn limit_count_value(value: Value) -> Result<usize, AqError> {
@@ -5600,7 +4331,7 @@ fn evaluate_limit_counts(
 ) -> Result<Vec<usize>, AqError> {
     evaluate_query(query, input, bindings, context)?
         .into_iter()
-        .map(|frame| limit_count_value(frame.value))
+        .map(limit_count_value)
         .collect()
 }
 
@@ -5630,7 +4361,7 @@ fn take_of(
 ) -> Result<Value, AqError> {
     let limit = evaluate_nonnegative_count_arg("take", count, input, bindings, context)?;
     let values = expect_array_input("take", input)?;
-    Ok(Value::Array(values.iter().take(limit).cloned().collect()))
+    Ok(Value::array(values.iter().take(limit).cloned().collect()))
 }
 
 fn skip_of(
@@ -5641,169 +4372,12 @@ fn skip_of(
 ) -> Result<Value, AqError> {
     let skip = evaluate_nonnegative_count_arg("skip", count, input, bindings, context)?;
     let values = expect_array_input("skip", input)?;
-    Ok(Value::Array(values.iter().skip(skip).cloned().collect()))
-}
-
-fn skip_query_of(
-    count: &Query,
-    expr: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if let Some(skip) = literal_nonnegative_count_query_value("skip", count) {
-        let skip = skip?;
-        if let Some(Expr::Path(path)) = direct_stage_expr(expr) {
-            if let Some(values) = evaluate_direct_static_path(path, input) {
-                return Ok(values?.into_iter().skip(skip).collect());
-            }
-        }
-    }
-
-    let skips = evaluate_nonnegative_count_query("skip", count, input, bindings, context)?;
-    let mut out = Vec::new();
-    for skip in skips {
-        if let Some(Expr::Path(path)) = direct_stage_expr(expr) {
-            if let Some(values) = evaluate_direct_static_path(path, input) {
-                out.extend(values?.into_iter().skip(skip));
-                continue;
-            }
-        }
-        out.extend(
-            evaluate_query(expr, input, bindings, context)?
-                .into_iter()
-                .map(|frame| frame.value)
-                .skip(skip),
-        );
-    }
-    Ok(out)
-}
-
-fn first_query_of(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if query_is_plain_empty(query) {
-        return Ok(Vec::new());
-    }
-    Ok(evaluate_query_up_to(query, input, bindings, context, 1)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect())
-}
-
-fn last_query_of(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if query_is_plain_empty(query) {
-        return Ok(Vec::new());
-    }
-    Ok(evaluate_query_last(query, input, bindings, context)?
-        .map(|frame| vec![frame.value])
-        .unwrap_or_default())
-}
-
-fn nth_of(
-    indexes: &Query,
-    expr: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let indexes = evaluate_query(indexes, input, bindings, context)?
-        .into_iter()
-        .map(|frame| nth_index_of(frame.value))
-        .collect::<Result<Vec<_>, _>>()?;
-    let Some(max_index) = indexes.iter().copied().max() else {
-        return Ok(Vec::new());
-    };
-    if query_is_plain_empty(expr) {
-        return Ok(Vec::new());
-    }
-    if query_is_identity(expr) {
-        if let Value::Array(values) = input.untagged() {
-            let mut out = Vec::new();
-            for index in indexes {
-                if let Some(value) = values.get(index) {
-                    out.push(value.clone());
-                }
-            }
-            return Ok(out);
-        }
-    }
-    let values = evaluate_query_up_to(expr, input, bindings, context, max_index.saturating_add(1))?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    let mut out = Vec::new();
-    for index in indexes {
-        if let Some(value) = values.get(index) {
-            out.push(value.clone());
-        }
-    }
-    Ok(out)
-}
-
-fn recurse_of(
-    query: Option<&Query>,
-    condition: Option<&Query>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut out = Vec::new();
-    let mut pending = vec![input.clone()];
-
-    while let Some(current) = pending.pop() {
-        out.push(current.clone());
-        let mut next = match query {
-            Some(query) => evaluate_query_owned(query, current, bindings, context)?
-                .into_iter()
-                .map(|frame| frame.value)
-                .collect::<Vec<_>>(),
-            None => recurse_children_of(&current),
-        };
-        if let Some(condition) = condition {
-            let mut filtered = Vec::with_capacity(next.len());
-            for value in next {
-                if query_is_truthy(condition, &value, bindings, context)? {
-                    filtered.push(value);
-                }
-            }
-            next = filtered;
-        }
-        for value in next.into_iter().rev() {
-            pending.push(value);
-        }
-    }
-
-    Ok(out)
-}
-
-fn repeat_of(
-    query: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut out = Vec::new();
-    loop {
-        out.extend(
-            evaluate_query(query, input, bindings, context)?
-                .into_iter()
-                .map(|frame| frame.value),
-        );
-    }
+    Ok(Value::array(values.iter().skip(skip).cloned().collect()))
 }
 
 fn recurse_children_of(value: &Value) -> Vec<Value> {
     match value {
-        Value::Array(values) => values.clone(),
+        Value::Array(values) => values.to_vec(),
         Value::Object(values) => values.values().cloned().collect(),
         _ => Vec::new(),
     }
@@ -5818,170 +4392,24 @@ fn walk_of(
     let walked = match input {
         Value::Array(values) => {
             let mut walked = Vec::new();
-            for value in values {
+            for value in values.iter() {
                 walked.extend(walk_of(value, expr, bindings, context)?);
             }
-            Value::Array(walked)
+            Value::array(walked)
         }
         Value::Object(values) => {
-            let mut walked = IndexMap::new();
-            for (key, value) in values {
+            let mut walked = IndexMap::default();
+            for (key, value) in values.iter() {
                 if let Some(first) = walk_of(value, expr, bindings, context)?.into_iter().next() {
                     walked.insert(key.clone(), first);
                 }
             }
-            Value::Object(walked)
+            Value::object(walked)
         }
         _ => input.clone(),
     };
 
     evaluate_expr(expr, &walked, bindings, context)
-}
-
-fn while_of(
-    condition: &Query,
-    update: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut out = Vec::new();
-    let mut pending = vec![input.clone()];
-
-    while let Some(current) = pending.pop() {
-        if !query_is_truthy(condition, &current, bindings, context)? {
-            continue;
-        }
-
-        out.push(current.clone());
-        let next = evaluate_query_owned(update, current, bindings, context)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        for value in next.into_iter().rev() {
-            pending.push(value);
-        }
-    }
-
-    Ok(out)
-}
-
-fn until_of(
-    condition: &Query,
-    next: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut out = Vec::new();
-    let mut pending = vec![input.clone()];
-
-    while let Some(current) = pending.pop() {
-        if query_is_truthy(condition, &current, bindings, context)? {
-            out.push(current);
-            continue;
-        }
-
-        let next_values = evaluate_query_owned(next, current, bindings, context)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect::<Vec<_>>();
-        for value in next_values.into_iter().rev() {
-            pending.push(value);
-        }
-    }
-
-    Ok(out)
-}
-
-fn range_of(
-    args: &[Query],
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    range_of_up_to(args, input, bindings, context, usize::MAX)
-}
-
-fn range_of_up_to(
-    args: &[Query],
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    limit: usize,
-) -> Result<Vec<Value>, AqError> {
-    if let Some(values) = direct_exact_integer_range_values_up_to(args, input, bindings, limit) {
-        return values;
-    }
-
-    let values = args
-        .iter()
-        .map(|arg| evaluate_query_numbers("range", arg, input, bindings, context))
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut out = Vec::new();
-    match values.as_slice() {
-        [ends] => {
-            for end in ends {
-                extend_range_values_up_to(0.0, *end, 1.0, &mut out, limit);
-                if out.len() >= limit {
-                    break;
-                }
-            }
-        }
-        [starts, ends] => {
-            'outer_two: for start in starts {
-                for end in ends {
-                    extend_range_values_up_to(*start, *end, 1.0, &mut out, limit);
-                    if out.len() >= limit {
-                        break 'outer_two;
-                    }
-                }
-            }
-        }
-        [starts, ends, steps] => {
-            'outer_three: for start in starts {
-                for end in ends {
-                    for step in steps {
-                        extend_range_values_up_to(*start, *end, *step, &mut out, limit);
-                        if out.len() >= limit {
-                            break 'outer_three;
-                        }
-                    }
-                }
-            }
-        }
-        _ => return Err(AqError::Query("range expects 1 to 3 arguments".to_string())),
-    }
-    Ok(out)
-}
-
-fn direct_exact_integer_range_values_up_to(
-    args: &[Query],
-    input: &Value,
-    bindings: &Bindings,
-    limit: usize,
-) -> Option<Result<Vec<Value>, AqError>> {
-    let values = args
-        .iter()
-        .map(|arg| direct_single_value_query_value(arg, input, bindings))
-        .collect::<Option<Vec<_>>>()?;
-    let values = values
-        .iter()
-        .map(exact_integer_value)
-        .collect::<Option<Vec<_>>>()?;
-
-    let integers = match values.as_slice() {
-        [end] => exact_integer_range_values_up_to(0, *end, 1, limit)?,
-        [start, end] => exact_integer_range_values_up_to(*start, *end, 1, limit)?,
-        [start, end, step] => exact_integer_range_values_up_to(*start, *end, *step, limit)?,
-        _ => {
-            return Some(Err(AqError::Query(
-                "range expects 1 to 3 arguments".to_string(),
-            )))
-        }
-    };
-    Some(Ok(integers.into_iter().map(Value::Integer).collect()))
 }
 
 #[derive(Clone, Copy)]
@@ -6014,7 +4442,7 @@ fn try_evaluate_last_range_pipeline(
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Option<Option<EvalFrame>>, AqError> {
+) -> Result<Option<Option<Value>>, AqError> {
     let Some((Expr::Builtin(BuiltinExpr::Range(args)), suffix)) = pipeline.stages.split_first()
     else {
         return Ok(None);
@@ -6029,11 +4457,7 @@ fn try_evaluate_last_range_pipeline(
         return Ok(None);
     }
 
-    let value = project_last_range_value(projection, last)?;
-    Ok(Some(Some(EvalFrame {
-        value,
-        bindings: bindings.clone(),
-    })))
+    Ok(Some(Some(project_last_range_value(projection, last)?)))
 }
 
 fn analyze_last_range_projection(
@@ -6293,25 +4717,6 @@ fn numeric_constant_of(value: &Value) -> Option<f64> {
     }
 }
 
-fn extend_range_values_up_to(start: f64, end: f64, step: f64, out: &mut Vec<Value>, limit: usize) {
-    if step == 0.0 {
-        return;
-    }
-
-    let mut current = start;
-    if step > 0.0 {
-        while current < end && out.len() < limit {
-            out.push(number_value(current));
-            current += step;
-        }
-    } else {
-        while current > end && out.len() < limit {
-            out.push(number_value(current));
-            current += step;
-        }
-    }
-}
-
 fn combinations_of(
     input: &Value,
     count_expr: Option<&Expr>,
@@ -6322,7 +4727,7 @@ fn combinations_of(
         Some(expr) => {
             let count = evaluate_combinations_count(expr, input, bindings, context)?;
             if count <= 0 {
-                return Ok(vec![Value::Array(Vec::new())]);
+                return Ok(vec![Value::array(Vec::new())]);
             }
             let values = iterate_values_for_combinations(input)?;
             vec![values; usize::try_from(count).unwrap_or(usize::MAX)]
@@ -6375,7 +4780,7 @@ fn evaluate_combinations_count(
 
 fn iterate_values_for_combinations(value: &Value) -> Result<Vec<Value>, AqError> {
     match value {
-        Value::Array(values) => Ok(values.clone()),
+        Value::Array(values) => Ok(values.to_vec()),
         Value::Object(values) => Ok(values.values().cloned().collect()),
         other => Err(iterate_error(other)),
     }
@@ -6383,7 +4788,7 @@ fn iterate_values_for_combinations(value: &Value) -> Result<Vec<Value>, AqError>
 
 fn combinations_product(iterables: &[Vec<Value>]) -> Result<Vec<Value>, AqError> {
     if iterables.is_empty() {
-        return Ok(vec![Value::Array(Vec::new())]);
+        return Ok(vec![Value::array(Vec::new())]);
     }
 
     let mut out = Vec::new();
@@ -6399,7 +4804,7 @@ fn combinations_product_inner(
     out: &mut Vec<Value>,
 ) {
     if index == iterables.len() {
-        out.push(Value::Array(current.clone()));
+        out.push(Value::array(current.clone()));
         return;
     }
 
@@ -6486,7 +4891,7 @@ fn evaluate_query_numbers(
 ) -> Result<Vec<f64>, AqError> {
     evaluate_query(query, input, bindings, context)?
         .into_iter()
-        .map(|frame| match frame.value {
+        .map(|value| match value {
             Value::Integer(value) => Ok(value as f64),
             Value::Decimal(value) => Ok(value.to_f64_lossy()),
             Value::Float(value) => Ok(value),
@@ -6555,14 +4960,11 @@ fn evaluate_single_query_value(
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
-    let frames = evaluate_query_up_to(query, input, bindings, context, 2)?;
-    let Some(frame) = frames.first() else {
-        return Err(AqError::Query(format!("{name} requires exactly one value")));
-    };
-    if frames.len() != 1 {
-        return Err(AqError::Query(format!("{name} requires exactly one value")));
+    let mut values = evaluate_query_up_to(query, input, bindings, context, 2)?;
+    match (values.pop(), values.is_empty()) {
+        (Some(value), true) => Ok(value),
+        _ => Err(AqError::Query(format!("{name} requires exactly one value"))),
     }
-    Ok(frame.value.clone())
 }
 
 fn query_is_truthy(
@@ -6573,7 +4975,6 @@ fn query_is_truthy(
 ) -> Result<bool, AqError> {
     Ok(evaluate_query(query, input, bindings, context)?
         .into_iter()
-        .map(|frame| frame.value)
         .any(|value| is_truthy(&value)))
 }
 
@@ -6588,12 +4989,18 @@ fn borrowed_single_query_string<'a>(
     }
 }
 
+/// Compiles a regex with jq's (Oniguruma Perl_NT syntax) modifiers. By default
+/// `^`/`$` anchor the whole string and `.` excludes newlines; `s` is that
+/// default; `m` and `p` let `.` match newlines; `l` picks the longest match.
+/// fancy-regex adds look-around and backreferences.
 fn compile_regex_with_flags(
     name: &str,
     pattern: &str,
     flags: &str,
-) -> Result<(Regex, RegexBehavior), AqError> {
-    let mut builder = RegexBuilder::new(pattern);
+) -> Result<RegexCacheEntry, AqError> {
+    let pattern = oniguruma_escapes(pattern);
+    let mut builder = RegexBuilder::new(&pattern);
+    builder.oniguruma_mode(true);
     let mut behavior = RegexBehavior {
         global: false,
         no_empty: false,
@@ -6601,32 +5008,128 @@ fn compile_regex_with_flags(
     for flag in flags.chars() {
         match flag {
             'g' => behavior.global = true,
+            'n' => behavior.no_empty = true,
             'i' => {
                 builder.case_insensitive(true);
-            }
-            'm' => {
-                builder.multi_line(true);
-            }
-            's' => {
-                builder.dot_matches_new_line(true);
             }
             'x' => {
                 builder.ignore_whitespace(true);
             }
-            'n' => {
-                behavior.no_empty = true;
+            'm' | 'p' => {
+                builder.dot_matches_new_line(true);
             }
-            other => {
+            'l' => {
+                builder.leftmost_longest(true);
+            }
+            's' => {}
+            _ => {
                 return Err(AqError::Query(format!(
-                    "{name} does not support regex flag `{other}`"
+                    "{flags} is not a valid modifier string"
                 )));
             }
         }
     }
-    let regex = builder
-        .build()
-        .map_err(|error| AqError::Query(format!("{name} failed to compile regex: {error}")))?;
-    Ok((regex, behavior))
+    let compile = |builder: &RegexBuilder| {
+        builder
+            .build()
+            .map_err(|error| AqError::Query(format!("{name} failed to compile regex: {error}")))
+    };
+    let plain = compile(&builder)?;
+    let before_final_newline = match oniguruma_dollar_anchors(&pattern) {
+        std::borrow::Cow::Borrowed(_) => None,
+        std::borrow::Cow::Owned(rewritten) => Some(compile(builder.pattern(rewritten))?),
+    };
+    Ok((
+        Rc::new(CompiledRegex {
+            plain,
+            before_final_newline,
+        }),
+        behavior,
+    ))
+}
+
+/// A jq regex. Oniguruma's `$` also matches just before a final newline,
+/// which needs a look-ahead; that slower form is only used on text that ends
+/// in a newline, where it can differ.
+#[derive(Debug, Clone)]
+struct CompiledRegex {
+    plain: Regex,
+    before_final_newline: Option<Regex>,
+}
+
+impl CompiledRegex {
+    fn for_text(&self, text: &str) -> &Regex {
+        match &self.before_final_newline {
+            Some(regex) if text.ends_with('\n') => regex,
+            _ => &self.plain,
+        }
+    }
+}
+
+/// Rewrites escapes whose meaning differs from jq's Oniguruma (Perl_NT
+/// syntax): there `\h` and `\H` are the plain letters, not hex digits.
+fn oniguruma_escapes(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains("\\h") && !pattern.contains("\\H") {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len());
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some(letter @ ('h' | 'H')) => out.push(letter),
+            Some(escaped) => {
+                out.push('\\');
+                out.push(escaped);
+            }
+            None => out.push('\\'),
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
+/// Rewrites each `$` anchor (an unescaped `$` outside a character class) to
+/// `(?=\n?\z)`: the end of the string, or just before a final newline.
+fn oniguruma_dollar_anchors(pattern: &str) -> std::borrow::Cow<'_, str> {
+    if !pattern.contains('$') {
+        return std::borrow::Cow::Borrowed(pattern);
+    }
+    let mut out = String::with_capacity(pattern.len() + 16);
+    let mut chars = pattern.chars().peekable();
+    let mut class_depth = 0usize;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                out.push(ch);
+                if let Some(escaped) = chars.next() {
+                    out.push(escaped);
+                }
+            }
+            '[' => {
+                out.push(ch);
+                if class_depth == 0 {
+                    // A `]` (after an optional `^`) right after `[` is literal.
+                    if chars.peek() == Some(&'^') {
+                        out.extend(chars.next());
+                    }
+                    if chars.peek() == Some(&']') {
+                        out.extend(chars.next());
+                    }
+                }
+                class_depth += 1;
+            }
+            ']' if class_depth > 0 => {
+                out.push(ch);
+                class_depth -= 1;
+            }
+            '$' if class_depth == 0 => out.push_str("(?=\\n?\\z)"),
+            _ => out.push(ch),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 fn compile_regex_with_flags_cached(
@@ -6634,7 +5137,7 @@ fn compile_regex_with_flags_cached(
     pattern: &str,
     flags: &str,
     context: &EvaluationContext,
-) -> Result<(Regex, RegexBehavior), AqError> {
+) -> Result<RegexCacheEntry, AqError> {
     if let Some(compiled) = context.compiled_regex(pattern, flags) {
         return Ok(compiled);
     }
@@ -6668,6 +5171,11 @@ fn path_component_of(name: &str, value: &Value) -> Result<PathComponent, AqError
             }
             Ok(PathComponent::Index(truncated as isize))
         }
+        Value::Object(fields) => parse_slice_path_component(name, fields)?.ok_or_else(|| {
+            AqError::Query(format!(
+                "{name} path components must be strings, integers or slices, got object"
+            ))
+        }),
         other => Err(AqError::Query(format!(
             "{name} path components must be strings or integers, got {}",
             kind_name(other)
@@ -6710,7 +5218,7 @@ fn path_of_builtin(
     }
     Ok(evaluate_path_query_frames(query, input, bindings, context)?
         .into_iter()
-        .map(|frame| Value::Array(frame.path))
+        .map(|frame| Value::array(frame.path))
         .collect())
 }
 
@@ -6838,7 +5346,7 @@ fn constant_lookup_expr_value(
             expr,
         } => Ok(literal_slice_bound_expr_value(expr).and_then(|value| value_neg(value).ok())),
         Expr::Object(entries) => {
-            let mut fields = IndexMap::with_capacity(entries.len());
+            let mut fields = IndexMap::with_capacity_and_hasher(entries.len(), Default::default());
             for (key, value_expr) in entries {
                 let ObjectKey::Static(name) = key else {
                     return Ok(None);
@@ -6848,12 +5356,12 @@ fn constant_lookup_expr_value(
                 };
                 fields.insert(name.clone(), value);
             }
-            Ok(Some(Value::Object(fields)))
+            Ok(Some(Value::object(fields)))
         }
         Expr::Subquery(query) if query_is_simple_constant(query) => {
-            let frames = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
-            Ok(match frames.as_slice() {
-                [frame] => Some(frame.value.clone()),
+            let values = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
+            Ok(match values.as_slice() {
+                [value] => Some(value.clone()),
                 _ => None,
             })
         }
@@ -6948,11 +5456,7 @@ fn apply_exact_path_index<'a>(
                 if optional {
                     Ok(())
                 } else {
-                    Err(AqError::Query(format!(
-                        "cannot index {} with [{}]",
-                        kind_name(other),
-                        index
-                    )))
+                    Err(index_lookup_error(other, &Value::Integer(index as i64)))
                 }
             }
         },
@@ -6975,11 +5479,7 @@ fn apply_exact_path_index<'a>(
                 if optional {
                     Ok(())
                 } else {
-                    Err(AqError::Query(format!(
-                        "cannot index {} with [{}]",
-                        kind_name(other),
-                        index
-                    )))
+                    Err(index_lookup_error(other, &Value::Integer(index as i64)))
                 }
             }
         },
@@ -7009,7 +5509,7 @@ fn apply_exact_path_slice<'a>(
                 path.push(PathComponent::Slice { start, end });
                 let (start, end) = resolve_slice_bounds(start, end, items.len());
                 out.push(ExactPathFrameRef {
-                    value: ExactPathValueRef::from_owned(Value::Array(items[start..end].to_vec())),
+                    value: ExactPathValueRef::from_owned(Value::array(items[start..end].to_vec())),
                     path,
                 });
                 Ok(())
@@ -7029,7 +5529,10 @@ fn apply_exact_path_slice<'a>(
                 if optional {
                     Ok(())
                 } else {
-                    Err(AqError::Query(format!("cannot slice {}", kind_name(other))))
+                    Err(index_lookup_error(
+                        other,
+                        &slice_component_value(start, end),
+                    ))
                 }
             }
         },
@@ -7039,7 +5542,7 @@ fn apply_exact_path_slice<'a>(
                 path.push(PathComponent::Slice { start, end });
                 let (start, end) = resolve_slice_bounds(start, end, items.len());
                 out.push(ExactPathFrameRef {
-                    value: ExactPathValueRef::from_owned(Value::Array(items[start..end].to_vec())),
+                    value: ExactPathValueRef::from_owned(Value::array(items[start..end].to_vec())),
                     path,
                 });
                 Ok(())
@@ -7059,7 +5562,10 @@ fn apply_exact_path_slice<'a>(
                 if optional {
                     Ok(())
                 } else {
-                    Err(AqError::Query(format!("cannot slice {}", kind_name(other))))
+                    Err(index_lookup_error(
+                        other,
+                        &slice_component_value(start, end),
+                    ))
                 }
             }
         },
@@ -7096,7 +5602,7 @@ fn apply_exact_path_iterate<'a>(
                 Ok(())
             }
             Value::Object(fields) => {
-                for (key, value) in fields {
+                for (key, value) in fields.iter() {
                     let mut path = frame.path.clone();
                     path.push(PathComponent::Field(key.clone()));
                     out.push(ExactPathFrameRef {
@@ -7129,7 +5635,7 @@ fn apply_exact_path_iterate<'a>(
                 Ok(())
             }
             Value::Object(fields) => {
-                for (key, value) in fields {
+                for (key, value) in fields.iter() {
                     let mut path = frame.path.clone();
                     path.push(PathComponent::Field(key.clone()));
                     out.push(ExactPathFrameRef {
@@ -7176,7 +5682,7 @@ fn apply_exact_path_lookup<'a>(
                     path.push(PathComponent::Slice { start, end });
                     let (start, end) = resolve_slice_bounds(start, end, items.len());
                     out.push(ExactPathFrameRef {
-                        value: ExactPathValueRef::from_owned(Value::Array(
+                        value: ExactPathValueRef::from_owned(Value::array(
                             items[start..end].to_vec(),
                         )),
                         path,
@@ -7197,7 +5703,10 @@ fn apply_exact_path_lookup<'a>(
                 Value::Object(_) => Err(AqError::Query(
                     "cannot index object with object".to_string(),
                 )),
-                other => Err(AqError::Query(format!("cannot slice {}", kind_name(other)))),
+                other => Err(index_lookup_error(
+                    other,
+                    &slice_component_value(start, end),
+                )),
             },
             ExactPathValueRef::Owned(value) => match value.untagged() {
                 Value::Array(items) => {
@@ -7205,7 +5714,7 @@ fn apply_exact_path_lookup<'a>(
                     path.push(PathComponent::Slice { start, end });
                     let (start, end) = resolve_slice_bounds(start, end, items.len());
                     out.push(ExactPathFrameRef {
-                        value: ExactPathValueRef::from_owned(Value::Array(
+                        value: ExactPathValueRef::from_owned(Value::array(
                             items[start..end].to_vec(),
                         )),
                         path,
@@ -7226,7 +5735,10 @@ fn apply_exact_path_lookup<'a>(
                 Value::Object(_) => Err(AqError::Query(
                     "cannot index object with object".to_string(),
                 )),
-                other => Err(AqError::Query(format!("cannot slice {}", kind_name(other)))),
+                other => Err(index_lookup_error(
+                    other,
+                    &slice_component_value(start, end),
+                )),
             },
             ExactPathValueRef::Null => {
                 let mut path = frame.path;
@@ -7387,13 +5899,18 @@ fn contains_non_finite_path_component(values: &[Value]) -> bool {
     values.iter().any(value_contains_non_finite_float)
 }
 
+/// Iterative so arbitrarily deep values can't overflow the stack.
 fn value_contains_non_finite_float(value: &Value) -> bool {
-    match value.untagged() {
-        Value::Float(value) => !value.is_finite(),
-        Value::Array(values) => values.iter().any(value_contains_non_finite_float),
-        Value::Object(fields) => fields.values().any(value_contains_non_finite_float),
-        _ => false,
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value.untagged() {
+            Value::Float(value) if !value.is_finite() => return true,
+            Value::Array(values) => pending.extend(values.iter()),
+            Value::Object(fields) => pending.extend(fields.values()),
+            _ => {}
+        }
     }
+    false
 }
 
 fn exact_path_components_of(name: &str, values: &[Value]) -> Result<Vec<PathComponent>, AqError> {
@@ -7444,18 +5961,21 @@ fn exact_path_component_of(name: &str, value: &Value) -> Result<PathComponent, A
 
 fn parse_slice_path_component(
     name: &str,
-    fields: &IndexMap<String, Value>,
+    fields: &ObjectMap,
 ) -> Result<Option<PathComponent>, AqError> {
     if fields.keys().any(|key| key != "start" && key != "end") {
         return Ok(None);
     }
 
-    let start = fields
-        .get("start")
+    let bound = |key: &str| {
+        fields
+            .get(key)
+            .filter(|value| !matches!(value.untagged(), Value::Null))
+    };
+    let start = bound("start")
         .map(|value| slice_path_start_bound_of(name, value))
         .transpose()?;
-    let end = fields
-        .get("end")
+    let end = bound("end")
         .map(|value| slice_path_end_bound_of(name, value))
         .transpose()?;
     Ok(Some(PathComponent::Slice { start, end }))
@@ -7516,84 +6036,116 @@ fn evaluate_path_query_frames(
     context: &EvaluationContext,
 ) -> Result<Vec<PathValueFrame>, AqError> {
     let mut out = Vec::new();
-    for pipeline in &query.outputs {
-        out.extend(evaluate_path_pipeline_frames(
-            pipeline, input, bindings, context,
-        )?);
-    }
-    Ok(out)
-}
-
-fn evaluate_path_pipeline_frames(
-    pipeline: &Pipeline,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let mut current = vec![PathValueFrame {
+    let frame = PathValueFrame {
         value: input.clone(),
         path: Vec::new(),
         bindings: bindings.clone(),
-    }];
-    for (index, stage) in pipeline.stages.iter().enumerate() {
-        current = match apply_path_stage(stage, current.clone(), context) {
-            Ok(next) => next,
-            Err(AqError::Query(message))
-                if message.starts_with("Invalid path expression")
-                    && pipeline.stages.get(index + 1).is_some() =>
-            {
-                return invalid_path_pipeline_error(
-                    stage,
-                    pipeline
-                        .stages
-                        .get(index + 1)
-                        .expect("next stage should exist"),
-                    &current,
-                    bindings,
-                    context,
-                );
-            }
-            Err(error) => return Err(error),
-        };
-    }
-    Ok(current)
-}
-
-fn apply_path_stage(
-    expr: &Expr,
-    frames: Vec<PathValueFrame>,
-    context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let mut out = Vec::new();
-    for frame in frames {
-        out.extend(evaluate_path_expr(expr, frame, context)?);
-    }
+    };
+    stream_path_query(query, frame, context, &mut |frame| {
+        out.push(frame);
+        Ok(Flow::Continue)
+    })?;
     Ok(out)
 }
 
-fn evaluate_path_expr(
+fn emit_path_frames(frames: Vec<PathValueFrame>, emit: &mut PathEmit<'_>) -> Result<Flow, AqError> {
+    for frame in frames {
+        if emit(frame)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+    }
+    Ok(Flow::Continue)
+}
+
+/// Path-mode counterpart of `stream_query`: each output carries the path it
+/// was reached by, continuing from `frame.path`.
+fn stream_path_query(
+    query: &Query,
+    frame: PathValueFrame,
+    context: &EvaluationContext,
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
+    let scope = prepare_query_scope(query, &frame.bindings, context);
+    let (frame, context) = match &scope {
+        Some(scope) => (
+            PathValueFrame {
+                bindings: scope.bindings.clone(),
+                ..frame
+            },
+            &scope.context,
+        ),
+        None => (frame, context),
+    };
+    let mut frame = Some(frame);
+    for (index, pipeline) in query.outputs.iter().enumerate() {
+        let pipeline_frame = if index + 1 == query.outputs.len() {
+            frame.take()
+        } else {
+            frame.clone()
+        };
+        let Some(pipeline_frame) = pipeline_frame else {
+            break;
+        };
+        if stream_path_stages(&pipeline.stages, pipeline_frame, context, emit)? == Flow::Stop {
+            return Ok(Flow::Stop);
+        }
+    }
+    Ok(Flow::Continue)
+}
+
+fn stream_path_stages(
+    stages: &[Expr],
+    frame: PathValueFrame,
+    context: &EvaluationContext,
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
+    let Some((stage, rest)) = stages.split_first() else {
+        return emit(frame);
+    };
+    let Some(next_stage) = rest.first() else {
+        return stream_path_expr(stage, frame, context, emit);
+    };
+    let input_value = frame.value.clone();
+    let bindings = frame.bindings.clone();
+    let mut downstream = |next| stream_path_stages(rest, next, context, emit);
+    match stream_guarded(&mut downstream, |emit| {
+        stream_path_expr(stage, frame, context, emit)
+    })? {
+        Err(AqError::Query(message)) if message.starts_with("Invalid path expression") => {
+            invalid_path_pipeline_error(stage, next_stage, &input_value, &bindings, context)
+        }
+        result => result,
+    }
+}
+
+#[inline(never)]
+fn stream_path_expr(
     expr: &Expr,
     frame: PathValueFrame,
     context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
     match expr {
         Expr::Path(path) => {
             let scope_input = frame.value.clone();
-            apply_path_segments(&path.segments, vec![frame], &scope_input, context)
+            emit_path_frames(
+                apply_path_segments(&path.segments, vec![frame], &scope_input, context)?,
+                emit,
+            )
         }
         Expr::Access { base, segments } => {
             let scope_input = frame.value.clone();
-            let frame_bindings = frame.bindings.clone();
-            let base_frames = match evaluate_path_expr(
-                base,
-                PathValueFrame {
-                    value: scope_input.clone(),
-                    path: Vec::new(),
-                    bindings: frame_bindings.clone(),
-                },
-                context,
-            ) {
-                Ok(frames) => prefix_path_frames(&frame.path, frames),
+            let base_frame = PathValueFrame {
+                value: scope_input.clone(),
+                path: Vec::new(),
+                bindings: frame.bindings.clone(),
+            };
+            let mut base_frames = Vec::new();
+            match stream_path_expr(base, base_frame, context, &mut |base| {
+                base_frames.push(base);
+                Ok(Flow::Continue)
+            }) {
+                Ok(_) => {}
                 Err(AqError::Query(message))
                     if message == "path requires a path expression"
                         || message.starts_with("Invalid path expression") =>
@@ -7602,40 +6154,267 @@ fn evaluate_path_expr(
                         base,
                         segments,
                         &scope_input,
-                        &frame_bindings,
+                        &frame.bindings,
                         context,
                     );
                 }
                 Err(error) => return Err(error),
-            };
-            apply_path_segments(segments, base_frames, &scope_input, context)
+            }
+            let base_frames = prefix_path_frames(&frame.path, base_frames);
+            emit_path_frames(
+                apply_path_segments(segments, base_frames, &scope_input, context)?,
+                emit,
+            )
         }
-        Expr::Subquery(query) => Ok(prefix_path_frames(
-            &frame.path,
-            evaluate_path_query_frames(query, &frame.value, &frame.bindings, context)?,
-        )),
+        Expr::Subquery(query) => stream_path_query(query, frame, context, emit),
         Expr::FunctionCall { name, args } => {
-            evaluate_path_function_call(name, args, frame, context)
+            context.ensure_stack_headroom()?;
+            let (body, call_bindings, call_context) =
+                function_call_frame(name, args, &frame.bindings, context)?;
+            let frame = PathValueFrame {
+                bindings: call_bindings,
+                ..frame
+            };
+            stream_path_query(body.query(), frame, &call_context, emit)
         }
-        Expr::Bind { expr, pattern } => evaluate_path_binding(expr, pattern, frame, context),
-        Expr::Builtin(BuiltinExpr::Empty) => Ok(Vec::new()),
-        Expr::Builtin(BuiltinExpr::Select(predicate)) => {
-            let results = evaluate_expr(predicate, &frame.value, &frame.bindings, context)?;
-            if results.iter().any(is_truthy) {
-                Ok(vec![frame])
+        Expr::Bind { expr, pattern } => {
+            for bound in evaluate_expr(expr, &frame.value, &frame.bindings, context)? {
+                let mut bindings = frame.bindings.clone();
+                bind_pattern(pattern, &bound, &mut bindings, context)?;
+                let bound_frame = PathValueFrame {
+                    value: frame.value.clone(),
+                    path: frame.path.clone(),
+                    bindings,
+                };
+                if emit(bound_frame)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        Expr::If {
+            branches,
+            else_branch,
+        } => stream_path_if_chain(branches, else_branch, frame, context, emit),
+        Expr::Binary {
+            left,
+            op: BinaryOp::Alt,
+            right,
+        } => {
+            let mut any_truthy = false;
+            let flow = stream_path_expr(left, frame.clone(), context, &mut |left| {
+                if is_truthy(&left.value) {
+                    any_truthy = true;
+                    emit(left)
+                } else {
+                    Ok(Flow::Continue)
+                }
+            })?;
+            if any_truthy {
+                Ok(flow)
             } else {
-                Ok(Vec::new())
+                stream_path_expr(right, frame, context, emit)
             }
         }
-        Expr::Builtin(BuiltinExpr::GetPath(query)) => {
-            evaluate_getpath_path_frames(query, frame, context)
+        Expr::Try { body, catch } => {
+            let bindings = frame.bindings.clone();
+            match stream_guarded(emit, |emit| stream_path_expr(body, frame, context, emit))? {
+                Ok(flow) => Ok(flow),
+                Err(error) if error.is_uncatchable() => Err(error),
+                Err(error) => {
+                    let Some(catch) = catch else {
+                        return Ok(Flow::Continue);
+                    };
+                    // A handler's outputs are plain values, never paths.
+                    let handled =
+                        evaluate_expr(catch, &error.into_catch_value(), &bindings, context)?;
+                    match handled.first() {
+                        Some(value) => Err(AqError::Query(format!(
+                            "Invalid path expression with result {}",
+                            typed_rendered_value(value).1
+                        ))),
+                        None => Ok(Flow::Continue),
+                    }
+                }
+            }
         }
-        Expr::Builtin(BuiltinExpr::First) => path_first_frames(frame),
-        Expr::Builtin(BuiltinExpr::Last) => path_last_frames(frame),
-        Expr::Builtin(BuiltinExpr::Recurse { query, condition }) => {
-            recurse_path_frames(query.as_deref(), condition.as_deref(), frame, context)
+        Expr::Label { name, body } => {
+            match stream_guarded(emit, |emit| stream_path_query(body, frame, context, emit))? {
+                Err(AqError::BreakLabel(label)) if label == *name => Ok(Flow::Continue),
+                result => result,
+            }
         }
+        Expr::Break(name) => Err(AqError::BreakLabel(name.clone())),
+        Expr::Builtin(builtin) => stream_path_builtin(builtin, frame, context, emit),
         _ => invalid_path_expression_error(expr, &frame.value, &frame.bindings, context),
+    }
+}
+
+fn stream_path_if_chain(
+    branches: &[(Query, Query)],
+    else_branch: &Query,
+    frame: PathValueFrame,
+    context: &EvaluationContext,
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
+    let Some(((condition, branch), rest)) = branches.split_first() else {
+        return stream_path_query(else_branch, frame, context, emit);
+    };
+    stream_query(
+        condition,
+        &frame.value,
+        &frame.bindings,
+        context,
+        &mut |value| {
+            if is_truthy(&value) {
+                stream_path_query(branch, frame.clone(), context, emit)
+            } else {
+                stream_path_if_chain(rest, else_branch, frame.clone(), context, emit)
+            }
+        },
+    )
+}
+
+fn stream_path_limit(
+    limit: usize,
+    query: &Query,
+    frame: PathValueFrame,
+    context: &EvaluationContext,
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
+    if limit == 0 {
+        return Ok(Flow::Continue);
+    }
+    let mut seen = 0usize;
+    let mut downstream = Flow::Continue;
+    stream_path_query(query, frame, context, &mut |frame| {
+        seen += 1;
+        downstream = emit(frame)?;
+        Ok(if downstream == Flow::Stop || seen >= limit {
+            Flow::Stop
+        } else {
+            Flow::Continue
+        })
+    })?;
+    Ok(downstream)
+}
+
+fn stream_path_builtin(
+    builtin: &BuiltinExpr,
+    frame: PathValueFrame,
+    context: &EvaluationContext,
+    emit: &mut PathEmit<'_>,
+) -> Result<Flow, AqError> {
+    match builtin {
+        BuiltinExpr::Empty => Ok(Flow::Continue),
+        BuiltinExpr::Select(predicate) => stream_expr(
+            predicate,
+            &frame.value,
+            &frame.bindings,
+            context,
+            &mut |value| {
+                if is_truthy(&value) {
+                    emit(frame.clone())
+                } else {
+                    Ok(Flow::Continue)
+                }
+            },
+        ),
+        BuiltinExpr::GetPath(query) => {
+            emit_path_frames(evaluate_getpath_path_frames(query, frame, context)?, emit)
+        }
+        BuiltinExpr::First => emit_path_frames(path_first_frames(frame)?, emit),
+        BuiltinExpr::Last => emit_path_frames(path_last_frames(frame)?, emit),
+        BuiltinExpr::FirstQuery(query) => stream_path_limit(1, query, frame, context, emit),
+        BuiltinExpr::Limit { count, expr } => {
+            for limit in evaluate_limit_counts(count, &frame.value, &frame.bindings, context)? {
+                if stream_path_limit(limit, expr, frame.clone(), context, emit)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::SkipQuery { count, expr } => {
+            let skips = evaluate_nonnegative_count_query(
+                "skip",
+                count,
+                &frame.value,
+                &frame.bindings,
+                context,
+            )?;
+            for skip in skips {
+                let mut seen = 0usize;
+                let flow = stream_path_query(expr, frame.clone(), context, &mut |frame| {
+                    if seen < skip {
+                        seen += 1;
+                        Ok(Flow::Continue)
+                    } else {
+                        emit(frame)
+                    }
+                })?;
+                if flow == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::Nth { indexes, expr } => {
+            for index in evaluate_query(indexes, &frame.value, &frame.bindings, context)? {
+                let index = nth_index_of(index)?;
+                let mut seen = 0usize;
+                let mut found = None;
+                stream_path_query(expr, frame.clone(), context, &mut |frame| {
+                    if seen == index {
+                        found = Some(frame);
+                        return Ok(Flow::Stop);
+                    }
+                    seen += 1;
+                    Ok(Flow::Continue)
+                })?;
+                if let Some(found) = found {
+                    if emit(found)? == Flow::Stop {
+                        return Ok(Flow::Stop);
+                    }
+                }
+            }
+            Ok(Flow::Continue)
+        }
+        BuiltinExpr::Recurse { query, condition } => {
+            let mut pending = vec![frame];
+            while let Some(current) = pending.pop() {
+                let mut children = match query {
+                    Some(query) => {
+                        let mut children = Vec::new();
+                        stream_path_query(query, current.clone(), context, &mut |child| {
+                            children.push(child);
+                            Ok(Flow::Continue)
+                        })?;
+                        children
+                    }
+                    None => recurse_children_path_frames(&current),
+                };
+                if emit(current)? == Flow::Stop {
+                    return Ok(Flow::Stop);
+                }
+                if let Some(condition) = condition {
+                    let mut kept = Vec::with_capacity(children.len());
+                    for child in children {
+                        if query_is_truthy(condition, &child.value, &child.bindings, context)? {
+                            kept.push(child);
+                        }
+                    }
+                    children = kept;
+                }
+                pending.extend(children.into_iter().rev());
+            }
+            Ok(Flow::Continue)
+        }
+        _ => invalid_path_expression_error(
+            &Expr::Builtin(builtin.clone()),
+            &frame.value,
+            &frame.bindings,
+            context,
+        ),
     }
 }
 
@@ -7679,141 +6458,6 @@ fn path_last_frames(frame: PathValueFrame) -> Result<Vec<PathValueFrame>, AqErro
             kind_name(other)
         ))),
     }
-}
-
-fn evaluate_path_binding(
-    expr: &Expr,
-    pattern: &BindingPattern,
-    frame: PathValueFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let bound_values = evaluate_expr(expr, &frame.value, &frame.bindings, context)?;
-    let mut out = Vec::with_capacity(bound_values.len());
-    for bound_value in bound_values {
-        let mut bindings = frame.bindings.clone();
-        bind_pattern(pattern, &bound_value, &mut bindings, context)?;
-        out.push(PathValueFrame {
-            value: frame.value.clone(),
-            path: frame.path.clone(),
-            bindings,
-        });
-    }
-    Ok(out)
-}
-
-fn evaluate_path_function_call(
-    name: &str,
-    args: &[Query],
-    frame: PathValueFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let Some(binding) = frame.bindings.functions.lookup(name, args.len()) else {
-        return Err(AqError::Query(format!(
-            "{name}/{} is not defined",
-            args.len()
-        )));
-    };
-
-    match binding {
-        FunctionBinding::Arg {
-            query,
-            captured_values,
-            captured_scope,
-        } => {
-            if !args.is_empty() {
-                return Err(AqError::Query(format!(
-                    "{name}/{} is not defined",
-                    args.len()
-                )));
-            }
-            let call_bindings =
-                Bindings::with_values(captured_values.clone(), Rc::clone(captured_scope));
-            Ok(prefix_path_frames(
-                &frame.path,
-                evaluate_path_query_frames(
-                    query,
-                    &frame.value,
-                    &call_bindings,
-                    &context.with_functions(Rc::clone(captured_scope)),
-                )?,
-            ))
-        }
-        FunctionBinding::User {
-            params,
-            body,
-            captured_values,
-            captured_scope,
-        } => {
-            let captured_scope = captured_scope.upgrade().ok_or_else(|| {
-                AqError::Query("internal error: function scope is no longer available".to_string())
-            })?;
-            let mut call_scope = Rc::clone(&captured_scope);
-            for (param, arg_query) in params.iter().zip(args.iter()) {
-                let mut functions = IndexMap::new();
-                functions.insert(
-                    FunctionKey {
-                        name: param.clone(),
-                        arity: 0,
-                    },
-                    FunctionBinding::Arg {
-                        query: arg_query.clone(),
-                        captured_values: frame.bindings.values.clone(),
-                        captured_scope: Rc::clone(&frame.bindings.functions),
-                    },
-                );
-                call_scope = Rc::new(FunctionScope {
-                    parent: Some(call_scope),
-                    bindings: functions,
-                });
-            }
-            let call_bindings =
-                Bindings::with_values(captured_values.clone(), Rc::clone(&call_scope));
-            Ok(prefix_path_frames(
-                &frame.path,
-                evaluate_path_query_frames(
-                    body,
-                    &frame.value,
-                    &call_bindings,
-                    &context.with_functions(call_scope),
-                )?,
-            ))
-        }
-    }
-}
-
-fn recurse_path_frames(
-    query: Option<&Query>,
-    condition: Option<&Query>,
-    frame: PathValueFrame,
-    context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let mut out = Vec::new();
-    let mut pending = vec![frame];
-
-    while let Some(current) = pending.pop() {
-        out.push(current.clone());
-        let mut next = match query {
-            Some(query) => prefix_path_frames(
-                &current.path,
-                evaluate_path_query_frames(query, &current.value, &current.bindings, context)?,
-            ),
-            None => recurse_children_path_frames(&current),
-        };
-        if let Some(condition) = condition {
-            let mut filtered = Vec::with_capacity(next.len());
-            for frame in next {
-                if query_is_truthy(condition, &frame.value, &frame.bindings, context)? {
-                    filtered.push(frame);
-                }
-            }
-            next = filtered;
-        }
-        for value in next.into_iter().rev() {
-            pending.push(value);
-        }
-    }
-
-    Ok(out)
 }
 
 fn recurse_children_path_frames(frame: &PathValueFrame) -> Vec<PathValueFrame> {
@@ -7876,25 +6520,25 @@ fn path_values_from_components(path: &[PathComponent]) -> Vec<Value> {
         .collect()
 }
 
-fn invalid_path_expression_error(
+fn invalid_path_expression_error<T>(
     expr: &Expr,
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
+) -> Result<T, AqError> {
     let rendered = rendered_path_expression_result(expr, input, bindings, context)?;
     Err(AqError::Query(format!(
         "Invalid path expression with result {rendered}"
     )))
 }
 
-fn invalid_path_access_error(
+fn invalid_path_access_error<T>(
     base: &Expr,
     segments: &[Segment],
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
+) -> Result<T, AqError> {
     let value = path_expression_result_value(evaluate_expr(base, input, bindings, context)?);
     let rendered = typed_rendered_value(&value).1;
     let Some(segment) = segments.first() else {
@@ -7908,17 +6552,14 @@ fn invalid_path_access_error(
     )))
 }
 
-fn invalid_path_pipeline_error(
+fn invalid_path_pipeline_error<T>(
     expr: &Expr,
     next_stage: &Expr,
-    frames: &[PathValueFrame],
+    input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Vec<PathValueFrame>, AqError> {
-    let Some(frame) = frames.first() else {
-        return invalid_path_expression_error(expr, &Value::Null, bindings, context);
-    };
-    let value = path_expression_result_value(evaluate_expr(expr, &frame.value, bindings, context)?);
+) -> Result<T, AqError> {
+    let value = path_expression_result_value(evaluate_expr(expr, input, bindings, context)?);
     let rendered = typed_rendered_value(&value).1;
     let attempt = describe_invalid_path_stage_attempt(next_stage, &value, bindings, context)?;
     Err(AqError::Query(format_invalid_path_attempt_message(
@@ -7943,7 +6584,7 @@ fn rendered_path_expression_result(
 fn path_expression_result_value(values: Vec<Value>) -> Value {
     match values.as_slice() {
         [value] => value.clone(),
-        _ => Value::Array(values),
+        _ => Value::array(values),
     }
 }
 
@@ -8026,6 +6667,9 @@ fn number_value(value: f64) -> Value {
 }
 
 fn lossy_numeric_result(value: f64) -> Value {
+    if is_negative_zero(value) {
+        return Value::Float(value);
+    }
     if value.is_finite()
         && value.fract() == 0.0
         && value >= i64::MIN as f64
@@ -8036,6 +6680,21 @@ fn lossy_numeric_result(value: f64) -> Value {
             .unwrap_or_else(|_| Value::Float(value))
     } else {
         Value::Float(value)
+    }
+}
+
+/// jq keeps the sign of a zero computed in doubles, so `0 * -1` is `-0`.
+fn is_negative_zero(value: f64) -> bool {
+    value == 0.0 && value.is_sign_negative()
+}
+
+/// An integer product or quotient of zero, carrying the sign the same
+/// operation on doubles would give it.
+fn signed_integer_zero(left: i64, right: i64) -> Value {
+    if (left < 0) != (right < 0) {
+        Value::Float(-0.0)
+    } else {
+        Value::Integer(0)
     }
 }
 
@@ -8055,18 +6714,22 @@ fn numeric_to_f64_lossy(value: &Value) -> Option<f64> {
 fn compare_numeric_order(left: &Value, right: &Value) -> std::cmp::Ordering {
     match (left.untagged(), right.untagged()) {
         (Value::Integer(left), Value::Integer(right)) => left.cmp(right),
-        (Value::Decimal(left), Value::Decimal(right)) => {
-            left.as_bigdecimal().cmp(right.as_bigdecimal())
+        (Value::Decimal(left), Value::Decimal(right)) => left.cmp_exact(right),
+        (Value::Integer(left), Value::Decimal(right)) => right.cmp_exact_integer(*left).reverse(),
+        (Value::Decimal(left), Value::Integer(right)) => left.cmp_exact_integer(*right),
+        (left, right) => {
+            let left = numeric_to_f64_lossy(left).unwrap_or(f64::NAN);
+            let right = numeric_to_f64_lossy(right).unwrap_or(f64::NAN);
+            // jq orders nan below every other number.
+            match (left.is_nan(), right.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Less,
+                (false, true) => std::cmp::Ordering::Greater,
+                (false, false) => left
+                    .partial_cmp(&right)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            }
         }
-        (Value::Integer(left), Value::Decimal(right)) => {
-            BigDecimal::from(*left).cmp(right.as_bigdecimal())
-        }
-        (Value::Decimal(left), Value::Integer(right)) => {
-            left.as_bigdecimal().cmp(&BigDecimal::from(*right))
-        }
-        (left, right) => numeric_to_f64_lossy(left)
-            .and_then(|left| numeric_to_f64_lossy(right).and_then(|right| left.partial_cmp(&right)))
-            .unwrap_or(std::cmp::Ordering::Equal),
     }
 }
 
@@ -8097,9 +6760,16 @@ fn evaluate_expr(
         Expr::FormatString { operator, parts } => {
             evaluate_format_string(*operator, parts, input, bindings, context)
         }
-        Expr::FunctionCall { name, args } => {
-            evaluate_function_call(name, args, input, bindings, context)
-        }
+        Expr::Subquery(query) => evaluate_query(query, input, bindings, context),
+        Expr::FunctionCall { .. }
+        | Expr::ForEach { .. }
+        | Expr::If { .. }
+        | Expr::Try { .. }
+        | Expr::Label { .. }
+        | Expr::Break(_)
+        | Expr::Binary {
+            op: BinaryOp::Alt, ..
+        } => collect_stream(|emit| stream_expr(expr, input, bindings, context, emit)),
         Expr::Variable(name) => bindings
             .get_value(name)
             .cloned()
@@ -8112,10 +6782,10 @@ fn evaluate_expr(
         }
         Expr::Array(items) => {
             if let Some(values) = try_simple_array_constructor(items, bindings) {
-                return Ok(vec![Value::Array(values?)]);
+                return Ok(vec![Value::array(values?)]);
             }
             if let [Expr::Subquery(query)] = items.as_slice() {
-                return Ok(vec![Value::Array(evaluate_query_values(
+                return Ok(vec![Value::array(evaluate_query(
                     query, input, bindings, context,
                 )?)]);
             }
@@ -8123,16 +6793,16 @@ fn evaluate_expr(
             for item in items {
                 values.extend(evaluate_expr(item, input, bindings, context)?);
             }
-            Ok(vec![Value::Array(values)])
+            Ok(vec![Value::array(values)])
         }
         Expr::Object(fields) => {
             if let Some(object) = try_simple_object_constructor(fields, bindings) {
-                return Ok(vec![Value::Object(object?)]);
+                return Ok(vec![Value::object(object?)]);
             }
             if let Some(object) = try_direct_object_constructor(fields, input, bindings) {
-                return Ok(vec![Value::Object(object?)]);
+                return Ok(vec![Value::object(object?)]);
             }
-            let mut partials = vec![IndexMap::new()];
+            let mut partials = vec![IndexMap::default()];
             for (key_expr, value_expr) in fields {
                 let keys = evaluate_object_keys(key_expr, input, bindings, context)?;
                 if keys.is_empty() {
@@ -8157,10 +6827,9 @@ fn evaluate_expr(
                 partials = next;
             }
 
-            Ok(partials.into_iter().map(Value::Object).collect())
+            Ok(partials.into_iter().map(Value::object).collect())
         }
         Expr::Builtin(builtin) => evaluate_builtin(builtin, input, bindings, context),
-        Expr::Subquery(query) => evaluate_query_values(query, input, bindings, context),
         Expr::Bind { .. } => Err(AqError::Query(
             "internal error: binding expression reached direct evaluator".to_string(),
         )),
@@ -8173,37 +6842,6 @@ fn evaluate_expr(
             init,
             update,
         } => evaluate_reduce(source, pattern, init, update, input, bindings, context),
-        Expr::ForEach {
-            source,
-            pattern,
-            init,
-            update,
-            extract,
-        } => evaluate_foreach(
-            &ForeachSpec {
-                source,
-                pattern,
-                init,
-                update,
-                extract,
-            },
-            input,
-            bindings,
-            context,
-        ),
-        Expr::If {
-            branches,
-            else_branch,
-        } => evaluate_if(branches, else_branch, input, bindings, context),
-        Expr::Try { body, catch } => evaluate_try(body, catch.as_deref(), input, bindings, context),
-        Expr::Label { name, body } => {
-            match evaluate_query_catching_label(body, input, bindings, context, name)? {
-                LabelFlow::Continue(frames) | LabelFlow::Break(frames) => {
-                    Ok(frames_to_values(frames))
-                }
-            }
-        }
-        Expr::Break(name) => Err(AqError::BreakLabel(name.clone())),
         Expr::Assign { path, op, value } => {
             evaluate_assign(path, *op, value, input, bindings, context)
         }
@@ -8250,8 +6888,8 @@ fn try_simple_array_constructor(
 fn try_simple_object_constructor(
     fields: &[(ObjectKey, Expr)],
     bindings: &Bindings,
-) -> Option<Result<IndexMap<String, Value>, AqError>> {
-    let mut object = IndexMap::with_capacity(fields.len());
+) -> Option<Result<ObjectMap, AqError>> {
+    let mut object = IndexMap::with_capacity_and_hasher(fields.len(), Default::default());
     for (key_expr, value_expr) in fields {
         let ObjectKey::Static(key) = key_expr else {
             return None;
@@ -8271,8 +6909,8 @@ fn try_direct_object_constructor(
     fields: &[(ObjectKey, Expr)],
     input: &Value,
     bindings: &Bindings,
-) -> Option<Result<IndexMap<String, Value>, AqError>> {
-    let mut object = IndexMap::with_capacity(fields.len());
+) -> Option<Result<ObjectMap, AqError>> {
+    let mut object = IndexMap::with_capacity_and_hasher(fields.len(), Default::default());
     for (key_expr, value_expr) in fields {
         let key = match key_expr {
             ObjectKey::Static(key) => key.clone(),
@@ -8290,148 +6928,6 @@ fn try_direct_object_constructor(
     Some(Ok(object))
 }
 
-fn evaluate_expr_catching_label(
-    expr: &Expr,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<Value>>, AqError> {
-    match expr {
-        Expr::Subquery(query) => Ok(label_flow_values(evaluate_query_catching_label(
-            query,
-            input,
-            bindings,
-            context,
-            catch_label,
-        )?)),
-        Expr::Label { name, body } => {
-            match evaluate_query_catching_label(body, input, bindings, context, name)? {
-                LabelFlow::Continue(frames) | LabelFlow::Break(frames) => {
-                    Ok(LabelFlow::Continue(frames_to_values(frames)))
-                }
-            }
-        }
-        Expr::Break(name) => Err(AqError::BreakLabel(name.clone())),
-        Expr::ForEach {
-            source,
-            pattern,
-            init,
-            update,
-            extract,
-        } => evaluate_foreach_catching_label(
-            &ForeachSpec {
-                source,
-                pattern,
-                init,
-                update,
-                extract,
-            },
-            input,
-            bindings,
-            context,
-            catch_label,
-        ),
-        Expr::If {
-            branches,
-            else_branch,
-        } => {
-            evaluate_if_catching_label(branches, else_branch, input, bindings, context, catch_label)
-        }
-        Expr::Try { body, catch } => evaluate_try_catching_label(
-            body,
-            catch.as_deref(),
-            input,
-            bindings,
-            context,
-            catch_label,
-        ),
-        _ => Ok(LabelFlow::Continue(evaluate_expr(
-            expr, input, bindings, context,
-        )?)),
-    }
-}
-
-fn evaluate_function_call(
-    name: &str,
-    args: &[Query],
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let Some(binding) = bindings.functions.lookup(name, args.len()) else {
-        return Err(AqError::Query(format!(
-            "{name}/{} is not defined",
-            args.len()
-        )));
-    };
-    match binding {
-        FunctionBinding::Arg {
-            query,
-            captured_values,
-            captured_scope,
-        } => {
-            if !args.is_empty() {
-                return Err(AqError::Query(format!(
-                    "{name}/{} is not defined",
-                    args.len()
-                )));
-            }
-            let call_bindings =
-                Bindings::with_values(captured_values.clone(), Rc::clone(captured_scope));
-            Ok(evaluate_query(
-                query,
-                input,
-                &call_bindings,
-                &context.with_functions(Rc::clone(captured_scope)),
-            )?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect())
-        }
-        FunctionBinding::User {
-            params,
-            body,
-            captured_values,
-            captured_scope,
-        } => {
-            let captured_scope = captured_scope.upgrade().ok_or_else(|| {
-                AqError::Query("internal error: function scope is no longer available".to_string())
-            })?;
-            let mut call_scope = Rc::clone(&captured_scope);
-            for (param, arg_query) in params.iter().zip(args.iter()) {
-                let mut functions = IndexMap::new();
-                functions.insert(
-                    FunctionKey {
-                        name: param.clone(),
-                        arity: 0,
-                    },
-                    FunctionBinding::Arg {
-                        query: arg_query.clone(),
-                        captured_values: bindings.values.clone(),
-                        captured_scope: Rc::clone(&bindings.functions),
-                    },
-                );
-                call_scope = Rc::new(FunctionScope {
-                    parent: Some(call_scope),
-                    bindings: functions,
-                });
-            }
-            let call_bindings =
-                Bindings::with_values(captured_values.clone(), Rc::clone(&call_scope));
-            Ok(evaluate_query(
-                body,
-                input,
-                &call_bindings,
-                &context.with_functions(call_scope),
-            )?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect())
-        }
-    }
-}
-
 fn evaluate_builtin(
     builtin: &BuiltinExpr,
     input: &Value,
@@ -8440,10 +6936,32 @@ fn evaluate_builtin(
 ) -> Result<Vec<Value>, AqError> {
     match builtin {
         BuiltinExpr::Input => context
-            .pop_next_input()
+            .pop_next_input()?
             .map(|value| vec![value])
             .ok_or(AqError::Break),
-        BuiltinExpr::Inputs => Ok(context.drain_inputs()),
+        BuiltinExpr::Range(args) => {
+            if let Some(values) = direct_integer_range_values(args, input, bindings) {
+                return values;
+            }
+            collect_stream(|emit| stream_builtin(builtin, input, bindings, context, emit))
+        }
+        BuiltinExpr::Empty
+        | BuiltinExpr::Inputs
+        | BuiltinExpr::Select(_)
+        | BuiltinExpr::FirstQuery(_)
+        | BuiltinExpr::LastQuery(_)
+        | BuiltinExpr::Limit { .. }
+        | BuiltinExpr::SkipQuery { .. }
+        | BuiltinExpr::Nth { .. }
+        | BuiltinExpr::IsEmpty(_)
+        | BuiltinExpr::AnyFrom { .. }
+        | BuiltinExpr::AllFrom { .. }
+        | BuiltinExpr::Repeat(_)
+        | BuiltinExpr::Recurse { .. }
+        | BuiltinExpr::While { .. }
+        | BuiltinExpr::Until { .. } => {
+            collect_stream(|emit| stream_builtin(builtin, input, bindings, context, emit))
+        }
         BuiltinExpr::ModuleMeta(options) => Ok(vec![module_meta_of(input, options)?]),
         BuiltinExpr::Length => Ok(vec![length_of(input)?]),
         BuiltinExpr::Utf8ByteLength => Ok(vec![Value::Integer(utf8_byte_length_of(input)?)]),
@@ -8455,19 +6973,6 @@ fn evaluate_builtin(
         BuiltinExpr::Del(query) => Ok(vec![del_of(input, query, bindings, context)?]),
         BuiltinExpr::Error(expr) => error_of(input, expr.as_deref(), bindings, context),
         BuiltinExpr::Env => Ok(vec![env_of()]),
-        BuiltinExpr::Select(predicate) => {
-            let selected = if let Some(result) = simple_truthy_expr(predicate, input) {
-                result?
-            } else {
-                let values = evaluate_expr(predicate, input, bindings, context)?;
-                values.iter().any(is_truthy)
-            };
-            if selected {
-                Ok(vec![input.clone()])
-            } else {
-                Ok(Vec::new())
-            }
-        }
         BuiltinExpr::Add => Ok(vec![add_of(input)?]),
         BuiltinExpr::AddQuery(query) => Ok(vec![add_query_of(input, query, bindings, context)?]),
         BuiltinExpr::Avg => Ok(vec![avg_of(input)?]),
@@ -8484,7 +6989,6 @@ fn evaluate_builtin(
             input, container, bindings, context,
         )?)]),
         BuiltinExpr::First => Ok(vec![first_of(input)?]),
-        BuiltinExpr::FirstQuery(query) => first_query_of(query, input, bindings, context),
         BuiltinExpr::Has(key) => Ok(vec![Value::Bool(has_of(input, key, bindings, context)?)]),
         BuiltinExpr::In(container) => Ok(vec![Value::Bool(in_of(
             input, container, bindings, context,
@@ -8495,41 +6999,16 @@ fn evaluate_builtin(
         BuiltinExpr::InSource { source, stream } => Ok(vec![Value::Bool(in_source_of(
             input, source, stream, bindings, context,
         )?)]),
-        BuiltinExpr::IsEmpty(expr) => Ok(vec![Value::Bool(isempty_of(
-            input, expr, bindings, context,
-        )?)]),
         BuiltinExpr::Last => Ok(vec![last_of(input)?]),
-        BuiltinExpr::LastQuery(query) => last_query_of(query, input, bindings, context),
-        BuiltinExpr::Limit { count, expr } => limit_of(count, expr, input, bindings, context),
         BuiltinExpr::Take(count) => Ok(vec![take_of(input, count, bindings, context)?]),
         BuiltinExpr::Skip(count) => Ok(vec![skip_of(input, count, bindings, context)?]),
-        BuiltinExpr::SkipQuery { count, expr } => {
-            skip_query_of(count, expr, input, bindings, context)
-        }
         BuiltinExpr::Map(expr) => Ok(vec![map_of(input, expr, bindings, context)?]),
         BuiltinExpr::MapValues(expr) => Ok(vec![map_values_of(input, expr, bindings, context)?]),
-        BuiltinExpr::Nth { indexes, expr } => nth_of(indexes, expr, input, bindings, context),
-        BuiltinExpr::Empty => Ok(Vec::new()),
-        BuiltinExpr::Range(args) => range_of(args, input, bindings, context),
         BuiltinExpr::Combinations(count) => {
             combinations_of(input, count.as_deref(), bindings, context)
         }
         BuiltinExpr::Bsearch(target) => bsearch_of(input, target, bindings, context),
-        BuiltinExpr::Recurse { query, condition } => recurse_of(
-            query.as_deref(),
-            condition.as_deref(),
-            input,
-            bindings,
-            context,
-        ),
-        BuiltinExpr::Repeat(query) => repeat_of(query, input, bindings, context),
         BuiltinExpr::Walk(expr) => walk_of(input, expr, bindings, context),
-        BuiltinExpr::While { condition, update } => {
-            while_of(condition, update, input, bindings, context)
-        }
-        BuiltinExpr::Until { condition, next } => {
-            until_of(condition, next, input, bindings, context)
-        }
         BuiltinExpr::Transpose => Ok(vec![transpose_of(input)?]),
         BuiltinExpr::Reverse => Ok(vec![reverse_of(input)?]),
         BuiltinExpr::Sort => Ok(vec![sort_of(input)?]),
@@ -8572,9 +7051,89 @@ fn evaluate_builtin(
         BuiltinExpr::ToNumber => Ok(vec![to_number_of(input)?]),
         BuiltinExpr::ToBool => Ok(vec![to_bool_of(input)?]),
         BuiltinExpr::ToBoolean => Ok(vec![to_boolean_of(input)?]),
-        BuiltinExpr::Infinite => Ok(vec![Value::Float(f64::MAX)]),
+        BuiltinExpr::Infinite => Ok(vec![Value::Float(f64::INFINITY)]),
         BuiltinExpr::Nan => Ok(vec![Value::Float(f64::NAN)]),
         BuiltinExpr::IsNan => Ok(vec![Value::Bool(isnan_of(input))]),
+        BuiltinExpr::Math(function @ (MathFunction::Finites | MathFunction::Normals)) => {
+            Ok(match function.apply(input)? {
+                Value::Bool(true) => vec![input.clone()],
+                _ => Vec::new(),
+            })
+        }
+        BuiltinExpr::Math(function) => Ok(vec![function.apply(input)?]),
+        BuiltinExpr::Fma(args) => {
+            let [x, y, z] = args.as_ref();
+            let x = evaluate_single_query_number("fma", x, input, bindings, context)?;
+            let y = evaluate_single_query_number("fma", y, input, bindings, context)?;
+            let z = evaluate_single_query_number("fma", z, input, bindings, context)?;
+            Ok(vec![normalize_number_value(x.mul_add(y, z))])
+        }
+        BuiltinExpr::FormatNamed(expr) => evaluate_expr(expr, input, bindings, context)?
+            .iter()
+            .map(|name| {
+                let operator = match name.untagged() {
+                    Value::String(name) => FormatOperator::from_name(name)
+                        .ok_or_else(|| AqError::Query(format!("{name} is not a valid format")))?,
+                    other => {
+                        let (value_type, rendered) = typed_rendered_value(other);
+                        return Err(AqError::Query(format!(
+                            "{value_type} ({rendered}) is not a valid format"
+                        )));
+                    }
+                };
+                format_of(input, operator).map(Value::String)
+            })
+            .collect(),
+        BuiltinExpr::Stderr => {
+            let rendered = input.to_json_text()?;
+            let mut stderr = std::io::stderr();
+            stderr
+                .write_all(rendered.as_bytes())
+                .map_err(|error| AqError::io(None, error))?;
+            Ok(vec![input.clone()])
+        }
+        BuiltinExpr::Halt => Err(AqError::Halt {
+            code: 0,
+            message: String::new(),
+        }),
+        BuiltinExpr::HaltError(code) => {
+            let code = match code {
+                Some(code) => {
+                    let code = evaluate_single_argument_value(
+                        "halt_error",
+                        code,
+                        input,
+                        bindings,
+                        context,
+                    )?;
+                    match numeric_to_f64_lossy(&code) {
+                        Some(code) => code as i32,
+                        None => {
+                            return Err(AqError::Query("halt_error/1: number required".to_string()))
+                        }
+                    }
+                }
+                None => 5,
+            };
+            let message = match input.untagged() {
+                Value::String(text) => text.clone(),
+                other => format!("{}\n", other.to_json_text()?),
+            };
+            Err(AqError::Halt { code, message })
+        }
+        BuiltinExpr::Math2 {
+            function,
+            left,
+            right,
+        } => {
+            let name = function.name();
+            let left = evaluate_single_query_number(name, left, input, bindings, context)?;
+            let right = evaluate_single_query_number(name, right, input, bindings, context)?;
+            Ok(vec![function.apply(left, right)])
+        }
+        BuiltinExpr::LocalTime => Ok(vec![localtime_of(input)?]),
+        BuiltinExpr::InputFilename => Ok(vec![context.current_input_filename()]),
+        BuiltinExpr::InputLineNumber => Ok(vec![Value::Integer(0)]),
         BuiltinExpr::Test { regex, flags } => Ok(vec![Value::Bool(test_of(
             input,
             regex,
@@ -8582,13 +7141,9 @@ fn evaluate_builtin(
             bindings,
             context,
         )?)]),
-        BuiltinExpr::Capture { regex, flags } => Ok(vec![capture_of(
-            input,
-            regex,
-            flags.as_deref(),
-            bindings,
-            context,
-        )?]),
+        BuiltinExpr::Capture { regex, flags } => {
+            capture_of(input, regex, flags.as_deref(), bindings, context)
+        }
         BuiltinExpr::Match { regex, flags } => {
             match_of(input, regex, flags.as_deref(), bindings, context)
         }
@@ -8655,12 +7210,6 @@ fn evaluate_builtin(
             predicate.as_deref(),
             bindings,
             context,
-        )?)]),
-        BuiltinExpr::AnyFrom { source, predicate } => Ok(vec![Value::Bool(any_from_of(
-            input, source, predicate, bindings, context,
-        )?)]),
-        BuiltinExpr::AllFrom { source, predicate } => Ok(vec![Value::Bool(all_from_of(
-            input, source, predicate, bindings, context,
         )?)]),
         BuiltinExpr::Join(separator) => join_of(input, separator, bindings, context),
         BuiltinExpr::JoinInput { index, key } => {
@@ -8752,6 +7301,7 @@ fn evaluate_builtin(
         BuiltinExpr::ToStream => tostream_of(input),
         BuiltinExpr::LeafPaths => leaf_paths_of_builtin(input),
         BuiltinExpr::Indices(expr) => indices_of(input, expr, bindings, context),
+        BuiltinExpr::StrIndices(expr) => str_indices_of(input, expr, bindings, context),
         BuiltinExpr::IndexInput(query) => {
             Ok(vec![index_input_of(input, query, bindings, context)?])
         }
@@ -8776,255 +7326,6 @@ fn evaluate_builtin(
     }
 }
 
-fn evaluate_if(
-    branches: &[(Query, Query)],
-    else_branch: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if let Some(value) = direct_single_value_if_value(branches, else_branch, input, bindings) {
-        return Ok(vec![value]);
-    }
-    evaluate_if_branch_chain(branches, else_branch, input, bindings, context)
-}
-
-fn evaluate_if_catching_label(
-    branches: &[(Query, Query)],
-    else_branch: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<Value>>, AqError> {
-    if let Some(value) = direct_single_value_if_value(branches, else_branch, input, bindings) {
-        return Ok(LabelFlow::Continue(vec![value]));
-    }
-    evaluate_if_branch_chain_catching_label(
-        branches,
-        else_branch,
-        input,
-        bindings,
-        context,
-        catch_label,
-    )
-}
-
-fn evaluate_if_branch_chain(
-    branches: &[(Query, Query)],
-    else_branch: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let Some((condition, branch)) = branches.first() else {
-        return Ok(evaluate_query(else_branch, input, bindings, context)?
-            .into_iter()
-            .map(|frame| frame.value)
-            .collect());
-    };
-
-    let condition_values = evaluate_query(condition, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-    if condition_values.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut out = Vec::new();
-    for value in condition_values {
-        if is_truthy(&value) {
-            out.extend(
-                evaluate_query(branch, input, bindings, context)?
-                    .into_iter()
-                    .map(|frame| frame.value),
-            );
-        } else {
-            out.extend(evaluate_if_branch_chain(
-                &branches[1..],
-                else_branch,
-                input,
-                bindings,
-                context,
-            )?);
-        }
-    }
-    Ok(out)
-}
-
-fn evaluate_if_branch_chain_catching_label(
-    branches: &[(Query, Query)],
-    else_branch: &Query,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<Value>>, AqError> {
-    let Some((condition, branch)) = branches.first() else {
-        return Ok(label_flow_values(evaluate_query_catching_label(
-            else_branch,
-            input,
-            bindings,
-            context,
-            catch_label,
-        )?));
-    };
-
-    let condition_values =
-        match evaluate_query_catching_label(condition, input, bindings, context, catch_label)? {
-            LabelFlow::Continue(frames) => frames_to_values(frames),
-            LabelFlow::Break(_) => return Ok(LabelFlow::Break(Vec::new())),
-        };
-    if condition_values.is_empty() {
-        return Ok(LabelFlow::Continue(Vec::new()));
-    }
-
-    let mut out = Vec::new();
-    for value in condition_values {
-        if is_truthy(&value) {
-            match evaluate_query_catching_label(branch, input, bindings, context, catch_label)? {
-                LabelFlow::Continue(frames) => out.extend(frames_to_values(frames)),
-                LabelFlow::Break(frames) => {
-                    out.extend(frames_to_values(frames));
-                    return Ok(LabelFlow::Break(out));
-                }
-            }
-        } else {
-            match evaluate_if_branch_chain_catching_label(
-                &branches[1..],
-                else_branch,
-                input,
-                bindings,
-                context,
-                catch_label,
-            )? {
-                LabelFlow::Continue(values) => out.extend(values),
-                LabelFlow::Break(values) => {
-                    out.extend(values);
-                    return Ok(LabelFlow::Break(out));
-                }
-            }
-        }
-    }
-    Ok(LabelFlow::Continue(out))
-}
-
-fn evaluate_try(
-    body: &Expr,
-    catch: Option<&Expr>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if let Expr::Builtin(BuiltinExpr::Repeat(query)) = body {
-        return evaluate_repeat_try(query, catch, input, bindings, context);
-    }
-    if let Expr::Subquery(query) = body {
-        return match evaluate_query_preserving_partial(query, input, bindings, context) {
-            Ok(frames) => Ok(frames_to_values(frames)),
-            Err(PartialEvaluation { partial, error }) => {
-                let mut values = frames_to_values(partial);
-                match error {
-                    AqError::BreakLabel(name) => Err(AqError::BreakLabel(name)),
-                    other => match catch {
-                        Some(catch) => {
-                            let value = other.into_catch_value();
-                            if expr_is_identity_path(catch) {
-                                values.push(value);
-                            } else {
-                                values.extend(evaluate_expr(catch, &value, bindings, context)?);
-                            }
-                            Ok(values)
-                        }
-                        None => Ok(values),
-                    },
-                }
-            }
-        };
-    }
-
-    match evaluate_expr(body, input, bindings, context) {
-        Ok(values) => Ok(values),
-        Err(AqError::BreakLabel(name)) => Err(AqError::BreakLabel(name)),
-        Err(error) => match catch {
-            Some(catch) => {
-                let value = error.into_catch_value();
-                if expr_is_identity_path(catch) {
-                    Ok(vec![value])
-                } else {
-                    evaluate_expr(catch, &value, bindings, context)
-                }
-            }
-            None => Ok(Vec::new()),
-        },
-    }
-}
-
-fn evaluate_repeat_try(
-    query: &Query,
-    catch: Option<&Expr>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut values = Vec::new();
-    loop {
-        match evaluate_query_preserving_partial(query, input, bindings, context) {
-            Ok(results) => values.extend(results.into_iter().map(|frame| frame.value)),
-            Err(PartialEvaluation {
-                partial,
-                error: AqError::BreakLabel(name),
-            }) => {
-                values.extend(frames_to_values(partial));
-                return Err(AqError::BreakLabel(name));
-            }
-            Err(PartialEvaluation { partial, error }) => {
-                values.extend(frames_to_values(partial));
-                match catch {
-                    Some(catch) => {
-                        let value = error.into_catch_value();
-                        if expr_is_identity_path(catch) {
-                            values.push(value);
-                        } else {
-                            values.extend(evaluate_expr(catch, &value, bindings, context)?);
-                        }
-                        return Ok(values);
-                    }
-                    None => return Ok(values),
-                }
-            }
-        }
-    }
-}
-
-fn evaluate_try_catching_label(
-    body: &Expr,
-    catch: Option<&Expr>,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-    catch_label: &str,
-) -> Result<LabelFlow<Vec<Value>>, AqError> {
-    match evaluate_expr_catching_label(body, input, bindings, context, catch_label) {
-        Ok(values) => Ok(values),
-        Err(AqError::BreakLabel(name)) => Err(AqError::BreakLabel(name)),
-        Err(error) => match catch {
-            Some(catch) => {
-                let value = error.into_catch_value();
-                if expr_is_identity_path(catch) {
-                    Ok(LabelFlow::Continue(vec![value]))
-                } else {
-                    Ok(LabelFlow::Continue(evaluate_expr(
-                        catch, &value, bindings, context,
-                    )?))
-                }
-            }
-            None => Ok(LabelFlow::Continue(Vec::new())),
-        },
-    }
-}
-
 fn evaluate_assign(
     path: &Query,
     op: AssignOp,
@@ -9042,11 +7343,12 @@ fn evaluate_assign(
         AssignOp::Set => evaluate_set_assign(&paths, value, input, bindings, context),
         AssignOp::Update => evaluate_update_assign(&paths, value, input, bindings, context),
         AssignOp::UpdateWith(op) => {
-            evaluate_compound_assign(&paths, op, value, input, bindings, context)
+            evaluate_update_with_owned(&paths, op, value, input.clone(), bindings, context)
         }
     }
 }
 
+#[inline(never)]
 fn evaluate_assign_owned(
     path: &Query,
     op: AssignOp,
@@ -9064,9 +7366,50 @@ fn evaluate_assign_owned(
         AssignOp::Set => evaluate_set_assign_owned(&paths, value, input, bindings, context),
         AssignOp::Update => evaluate_update_assign_owned(&paths, value, input, bindings, context),
         AssignOp::UpdateWith(op) => {
-            evaluate_compound_assign(&paths, op, value, &input, bindings, context)
+            evaluate_update_with_owned(&paths, op, value, input, bindings, context)
         }
     }
+}
+
+/// `lhs op= rhs`, which jq defines as `rhs as $x | lhs |= . op $x` (for `//=`,
+/// `. // $x`): one result per right-hand value, with every path updated in it.
+/// Evaluating the right side up front also frees the input to be updated in
+/// place instead of copied.
+fn evaluate_update_with_owned(
+    paths: &[Vec<PathComponent>],
+    op: BinaryOp,
+    value: &Expr,
+    input: Value,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+) -> Result<Vec<Value>, AqError> {
+    let rights = evaluate_expr(value, &input, bindings, context)?;
+    let mut ordered_paths = paths.to_vec();
+    ordered_paths.sort_by(|left, right| compare_update_paths_desc(left, right));
+    let count = rights.len();
+    let mut input = Some(input);
+    let mut out = Vec::with_capacity(count);
+    for (index, right) in rights.iter().enumerate() {
+        let mut document = if index + 1 == count {
+            input.take().unwrap_or(Value::Null)
+        } else {
+            input.clone().unwrap_or(Value::Null)
+        };
+        for path in &ordered_paths {
+            let updated = {
+                let current = getpath_value(&document, path)?;
+                match op {
+                    BinaryOp::Add => value_add(&current, right)?,
+                    BinaryOp::Alt if is_truthy(&current) => current,
+                    BinaryOp::Alt => right.clone(),
+                    _ => value_math(&current, op, right)?,
+                }
+            };
+            setpath_value_in_place(&mut document, path, &updated)?;
+        }
+        out.push(document);
+    }
+    Ok(out)
 }
 
 fn evaluate_set_assign(
@@ -9173,38 +7516,6 @@ fn evaluate_update_assign_owned(
     Ok(documents)
 }
 
-fn evaluate_compound_assign(
-    paths: &[Vec<PathComponent>],
-    op: BinaryOp,
-    value: &Expr,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let mut documents = vec![input.clone()];
-    let mut ordered_paths = paths.to_vec();
-    ordered_paths.sort_by(|left, right| compare_update_paths_desc(left, right));
-    for path in &ordered_paths {
-        let mut next = Vec::new();
-        for document in documents {
-            let current = getpath_value(&document, path)?;
-            let replacements =
-                compound_assignment_replacements(op, &current, value, input, bindings, context)?;
-            if replacements.is_empty() {
-                next.push(delpaths_value(&document, std::slice::from_ref(path))?);
-                continue;
-            }
-            for replacement in replacements {
-                let mut updated = document.clone();
-                setpath_value_in_place(&mut updated, path, &replacement)?;
-                next.push(updated);
-            }
-        }
-        documents = next;
-    }
-    Ok(documents)
-}
-
 fn compare_update_paths_desc(
     left: &[PathComponent],
     right: &[PathComponent],
@@ -9244,38 +7555,6 @@ fn update_path_component_rank(component: &PathComponent) -> u8 {
         PathComponent::Field(_) => 0,
         PathComponent::Index(_) => 1,
         PathComponent::Slice { .. } => 2,
-    }
-}
-
-fn compound_assignment_replacements(
-    op: BinaryOp,
-    current: &Value,
-    value: &Expr,
-    scope_input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    match op {
-        BinaryOp::Add => evaluate_expr(value, scope_input, bindings, context)?
-            .into_iter()
-            .map(|right| value_add(current, &right))
-            .collect(),
-        BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div | BinaryOp::Mod => {
-            evaluate_expr(value, scope_input, bindings, context)?
-                .into_iter()
-                .map(|right| value_math(current, op, &right))
-                .collect()
-        }
-        BinaryOp::Alt => {
-            if is_truthy(current) {
-                Ok(vec![current.clone()])
-            } else {
-                evaluate_expr(value, scope_input, bindings, context)
-            }
-        }
-        _ => Err(AqError::Query(
-            "internal error: unsupported compound assignment operator".to_string(),
-        )),
     }
 }
 
@@ -9369,12 +7648,13 @@ fn evaluate_unary(
 
 fn value_neg(value: Value) -> Result<Value, AqError> {
     match value {
-        Value::Integer(value) => value
+        Value::Integer(value) => Ok(value
             .checked_neg()
             .map(Value::Integer)
-            .ok_or_else(|| AqError::Query("integer negation overflow".to_string())),
+            .unwrap_or_else(|| Value::Float(-(value as f64)))),
         Value::Decimal(value) => Ok(Value::Decimal(value.negated())),
-        Value::Float(value) => Ok(Value::Float(-value)),
+        // jq negates as `0 - x`, so zero of either sign negates to `0`.
+        Value::Float(value) => Ok(Value::Float(0.0 - value)),
         other => {
             let (value_type, rendered) = typed_rendered_value(&other);
             Err(AqError::Query(format!(
@@ -9393,7 +7673,7 @@ fn evaluate_binary(
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
     if op == BinaryOp::Alt {
-        return evaluate_alt(left, right, input, bindings, context);
+        return collect_stream(|emit| stream_alt(left, right, input, bindings, context, emit));
     }
     if let Some(result) = try_evaluate_direct_single_value_binary(left, op, right, input, bindings)
     {
@@ -9489,6 +7769,7 @@ fn direct_single_value_expr_value(
     }
 }
 
+#[inline(never)]
 fn direct_single_value_if_value(
     branches: &[(Query, Query)],
     else_branch: &Query,
@@ -9513,43 +7794,6 @@ fn direct_single_value_query_value(
     direct_single_value_expr_value(stage, input, bindings)
 }
 
-fn evaluate_alt(
-    left: &Expr,
-    right: &Expr,
-    input: &Value,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    if let Some(left_value) = direct_single_value_expr_value(left, input, bindings) {
-        if is_truthy(&left_value) {
-            return Ok(vec![left_value]);
-        }
-        if let Some(right_value) = direct_single_value_expr_value(right, input, bindings) {
-            return Ok(vec![right_value]);
-        }
-    }
-
-    let left_values = evaluate_expr(left, input, bindings, context)?;
-    if left_values.is_empty() {
-        return evaluate_expr(right, input, bindings, context);
-    }
-    if left_values.len() == 1 {
-        let mut iter = left_values.into_iter();
-        if let Some(value) = iter.next() {
-            if is_truthy(&value) {
-                return Ok(vec![value]);
-            }
-        }
-        return evaluate_expr(right, input, bindings, context);
-    }
-    let truthy_values: Vec<Value> = left_values.into_iter().filter(is_truthy).collect();
-    if truthy_values.is_empty() {
-        evaluate_expr(right, input, bindings, context)
-    } else {
-        Ok(truthy_values)
-    }
-}
-
 fn evaluate_add(
     left_values: Vec<Value>,
     right: &Expr,
@@ -9558,8 +7802,20 @@ fn evaluate_add(
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
     let right_values = evaluate_expr(right, input, bindings, context)?;
+    add_value_lists(left_values, &right_values)
+}
+
+/// Every `left + right` pairing, right values outermost. With a single right
+/// value each left value is consumed, so unshared ones are extended in place.
+fn add_value_lists(left_values: Vec<Value>, right_values: &[Value]) -> Result<Vec<Value>, AqError> {
+    if let [right] = right_values {
+        return left_values
+            .into_iter()
+            .map(|left| value_add_owned(left, right))
+            .collect();
+    }
     let mut out = Vec::new();
-    for right in &right_values {
+    for right in right_values {
         for left in &left_values {
             out.push(value_add(left, right)?);
         }
@@ -9745,11 +8001,10 @@ fn evaluate_direct_static_segments_up_to(
                         if *optional {
                             return Some(Ok(Vec::new()));
                         }
-                        return Some(Err(AqError::Query(format!(
-                            "cannot index {} with [{}]",
-                            kind_name(other),
-                            index
-                        ))));
+                        return Some(Err(index_lookup_error(
+                            other,
+                            &Value::Integer(*index as i64),
+                        )));
                     }
                 },
                 None => {
@@ -9764,7 +8019,7 @@ fn evaluate_direct_static_segments_up_to(
                 Some(value) => match value.untagged() {
                     Value::Array(items) => {
                         let (start, end) = resolve_slice_bounds(*start, *end, items.len());
-                        return Some(Ok(vec![Value::Array(items[start..end].to_vec())]));
+                        return Some(Ok(vec![Value::array(items[start..end].to_vec())]));
                     }
                     Value::String(text) => {
                         return Some(Ok(vec![Value::String(slice_string(text, *start, *end))]));
@@ -9773,10 +8028,10 @@ fn evaluate_direct_static_segments_up_to(
                         if *optional {
                             return Some(Ok(Vec::new()));
                         }
-                        return Some(Err(AqError::Query(format!(
-                            "cannot slice {}",
-                            kind_name(other)
-                        ))));
+                        return Some(Err(index_lookup_error(
+                            other,
+                            &slice_component_value(*start, *end),
+                        )));
                     }
                 },
                 None => return Some(Ok(vec![Value::Null])),
@@ -9787,7 +8042,7 @@ fn evaluate_direct_static_segments_up_to(
                     Some(value) => match value.untagged() {
                         Value::Array(items) => {
                             let (start, end) = resolve_slice_bounds(start, end, items.len());
-                            return Some(Ok(vec![Value::Array(items[start..end].to_vec())]));
+                            return Some(Ok(vec![Value::array(items[start..end].to_vec())]));
                         }
                         Value::String(text) => {
                             return Some(Ok(vec![Value::String(slice_string(text, start, end))]));
@@ -9799,10 +8054,10 @@ fn evaluate_direct_static_segments_up_to(
                             )));
                         }
                         other => {
-                            return Some(Err(AqError::Query(format!(
-                                "cannot slice {}",
-                                kind_name(other)
-                            ))));
+                            return Some(Err(index_lookup_error(
+                                other,
+                                &slice_component_value(start, end),
+                            )));
                         }
                     },
                     None => return Some(Ok(vec![Value::Null])),
@@ -9928,16 +8183,10 @@ fn apply_segment(
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
     let mut out = Vec::new();
-    if let Segment::Lookup { expr, optional } = segment {
-        let lookups = evaluate_expr(expr, scope_input, bindings, context)?;
-        for value in values {
-            for lookup in &lookups {
-                apply_lookup(&value, lookup, *optional, &mut out)?;
-            }
-        }
-        return Ok(out);
-    }
-
+    let lookups = match segment {
+        Segment::Lookup { expr, .. } => evaluate_expr(expr, scope_input, bindings, context)?,
+        _ => Vec::new(),
+    };
     for value in values {
         match segment {
             Segment::Field { name, optional } => match value.untagged() {
@@ -9951,7 +8200,11 @@ fn apply_segment(
                     }
                 }
             },
-            Segment::Lookup { .. } => unreachable!("lookup segments are handled above"),
+            Segment::Lookup { optional, .. } => {
+                for lookup in &lookups {
+                    apply_lookup(&value, lookup, *optional, &mut out)?;
+                }
+            }
             Segment::Index { index, optional } => match value.untagged() {
                 Value::Array(items) => {
                     let resolved = resolve_index(*index, items.len());
@@ -9964,11 +8217,7 @@ fn apply_segment(
                 Value::Null => out.push(Value::Null),
                 other => {
                     if !*optional {
-                        return Err(AqError::Query(format!(
-                            "cannot index {} with [{}]",
-                            kind_name(other),
-                            index
-                        )));
+                        return Err(index_lookup_error(other, &Value::Integer(*index as i64)));
                     }
                 }
             },
@@ -9979,7 +8228,7 @@ fn apply_segment(
             } => match value.untagged() {
                 Value::Array(items) => {
                     let (start, end) = resolve_slice_bounds(*start, *end, items.len());
-                    out.push(Value::Array(items[start..end].to_vec()));
+                    out.push(Value::array(items[start..end].to_vec()));
                 }
                 Value::String(text) => {
                     out.push(Value::String(slice_string(text, *start, *end)));
@@ -9987,7 +8236,10 @@ fn apply_segment(
                 Value::Null => out.push(Value::Null),
                 other => {
                     if !*optional {
-                        return Err(AqError::Query(format!("cannot slice {}", kind_name(other))));
+                        return Err(index_lookup_error(
+                            other,
+                            &slice_component_value(*start, *end),
+                        ));
                     }
                 }
             },
@@ -10069,11 +8321,7 @@ fn apply_path_segment(
                 }
                 other => {
                     if !*optional {
-                        return Err(AqError::Query(format!(
-                            "cannot index {} with [{}]",
-                            kind_name(other),
-                            index
-                        )));
+                        return Err(index_lookup_error(other, &Value::Integer(*index as i64)));
                     }
                 }
             },
@@ -10087,7 +8335,7 @@ fn apply_path_segment(
                     path.push(slice_component_value(*start, *end));
                     let (start, end) = resolve_slice_bounds(*start, *end, items.len());
                     out.push(PathValueFrame {
-                        value: Value::Array(items[start..end].to_vec()),
+                        value: Value::array(items[start..end].to_vec()),
                         path,
                         bindings: frame.bindings,
                     });
@@ -10112,7 +8360,10 @@ fn apply_path_segment(
                 }
                 other => {
                     if !*optional {
-                        return Err(AqError::Query(format!("cannot slice {}", kind_name(other))));
+                        return Err(index_lookup_error(
+                            other,
+                            &slice_component_value(*start, *end),
+                        ));
                     }
                 }
             },
@@ -10129,7 +8380,7 @@ fn apply_path_segment(
                     }
                 }
                 Value::Object(fields) => {
-                    for (key, value) in fields {
+                    for (key, value) in fields.iter() {
                         let mut path = frame.path.clone();
                         path.push(Value::String(key.clone()));
                         out.push(PathValueFrame {
@@ -10156,45 +8407,50 @@ fn apply_lookup(
     optional: bool,
     out: &mut Vec<Value>,
 ) -> Result<(), AqError> {
+    match lookup_value(value, lookup) {
+        Ok(found) => {
+            out.push(found);
+            Ok(())
+        }
+        Err(_) if optional => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn lookup_value(value: &Value, lookup: &Value) -> Result<Value, AqError> {
     if let Some((start, end)) = lookup_slice_bounds(lookup) {
         match value.untagged() {
             Value::Array(items) => {
                 let (start, end) = resolve_slice_bounds(start, end, items.len());
-                out.push(Value::Array(items[start..end].to_vec()));
-                return Ok(());
+                return Ok(Value::array(items[start..end].to_vec()));
             }
             Value::String(text) => {
-                out.push(Value::String(slice_string(text, start, end)));
-                return Ok(());
+                return Ok(Value::String(slice_string(text, start, end)));
             }
-            Value::Null => {
-                out.push(Value::Null);
-                return Ok(());
-            }
+            Value::Null => return Ok(Value::Null),
             Value::Object(_) => {
                 return Err(AqError::Query(
                     "cannot index object with object".to_string(),
                 ));
             }
             other => {
-                return Err(AqError::Query(format!("cannot slice {}", kind_name(other))));
+                return Err(index_lookup_error(
+                    other,
+                    &slice_component_value(start, end),
+                ));
             }
         }
     }
 
     match (value.untagged(), lookup.untagged()) {
         (Value::Object(fields), Value::String(key)) => {
-            out.push(fields.get(key).cloned().unwrap_or(Value::Null));
-            Ok(())
+            Ok(fields.get(key).cloned().unwrap_or(Value::Null))
         }
         (Value::Array(items), Value::Integer(index)) => {
             let resolved = resolve_index(*index as isize, items.len());
-            out.push(
-                resolved
-                    .and_then(|index| items.get(index).cloned())
-                    .unwrap_or(Value::Null),
-            );
-            Ok(())
+            Ok(resolved
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Value::Null))
         }
         (Value::Array(items), Value::Decimal(index)) => {
             let resolved = index
@@ -10204,38 +8460,24 @@ fn apply_lookup(
                 .parse::<isize>()
                 .ok()
                 .and_then(|index| resolve_index(index, items.len()));
-            out.push(
-                resolved
-                    .and_then(|index| items.get(index).cloned())
-                    .unwrap_or(Value::Null),
-            );
-            Ok(())
+            Ok(resolved
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Value::Null))
         }
         (Value::Array(items), Value::Float(index)) if index.is_finite() => {
             let resolved = resolve_index(index.trunc() as isize, items.len());
-            out.push(
-                resolved
-                    .and_then(|index| items.get(index).cloned())
-                    .unwrap_or(Value::Null),
-            );
-            Ok(())
+            Ok(resolved
+                .and_then(|index| items.get(index).cloned())
+                .unwrap_or(Value::Null))
         }
-        (Value::Array(_), Value::Float(index)) if !index.is_finite() => {
-            out.push(Value::Null);
-            Ok(())
-        }
+        (Value::Array(_), Value::Float(index)) if !index.is_finite() => Ok(Value::Null),
         (
             Value::Null,
             Value::String(_) | Value::Integer(_) | Value::Decimal(_) | Value::Float(_),
-        ) => {
-            out.push(Value::Null);
-            Ok(())
-        }
+        ) => Ok(Value::Null),
         (Value::Object(_), other) => Err(index_lookup_error(value, other)),
         (Value::Array(_), other) => Err(index_lookup_error(value, other)),
-        (Value::Null, _other) if optional => Ok(()),
         (Value::Null, other) => Err(index_lookup_error(value, other)),
-        (_other, _) if optional => Ok(()),
         (other, lookup) => Err(index_lookup_error(other, lookup)),
     }
 }
@@ -10253,7 +8495,7 @@ fn apply_path_lookup(
                 path.push(slice_component_value(start, end));
                 let (start, end) = resolve_slice_bounds(start, end, items.len());
                 out.push(PathValueFrame {
-                    value: Value::Array(items[start..end].to_vec()),
+                    value: Value::array(items[start..end].to_vec()),
                     path,
                     bindings: frame.bindings.clone(),
                 });
@@ -10285,7 +8527,10 @@ fn apply_path_lookup(
                 ));
             }
             other => {
-                return Err(AqError::Query(format!("cannot slice {}", kind_name(other))));
+                return Err(index_lookup_error(
+                    other,
+                    &slice_component_value(start, end),
+                ));
             }
         }
     }
@@ -10379,14 +8624,12 @@ fn apply_path_lookup(
 }
 
 fn slice_component_value(start: Option<isize>, end: Option<isize>) -> Value {
-    let mut component = IndexMap::new();
-    if let Some(start) = start {
-        component.insert("start".to_string(), Value::Integer(start as i64));
-    }
-    if let Some(end) = end {
-        component.insert("end".to_string(), Value::Integer(end as i64));
-    }
-    Value::Object(component)
+    let bound =
+        |bound: Option<isize>| bound.map_or(Value::Null, |bound| Value::Integer(bound as i64));
+    Value::object(ObjectMap::from_iter([
+        ("start".to_string(), bound(start)),
+        ("end".to_string(), bound(end)),
+    ]))
 }
 
 fn index_lookup_error(base: &Value, lookup: &Value) -> AqError {
@@ -10430,47 +8673,37 @@ fn lookup_slice_bounds(lookup: &Value) -> Option<(Option<isize>, Option<isize>)>
     Some((start, end))
 }
 
+/// Slice bounds are rounded outward and saturate, so huge or infinite bounds
+/// clamp to the ends like jq.
 fn lookup_slice_start_bound_of(value: &Value) -> Option<Option<isize>> {
     match value.untagged() {
-        Value::Integer(value) => isize::try_from(*value).ok().map(Some),
-        Value::Decimal(value) => {
-            let floored = value.to_f64_lossy().floor();
-            if floored < isize::MIN as f64 || floored > isize::MAX as f64 {
-                return None;
-            }
-            Some(Some(floored as isize))
+        Value::Integer(value) => Some(Some(isize::try_from(*value).unwrap_or(if *value < 0 {
+            isize::MIN
+        } else {
+            isize::MAX
+        }))),
+        Value::Null => Some(None),
+        value => {
+            let bound = numeric_to_f64_lossy(value)?;
+            Some((!bound.is_nan()).then(|| bound.floor() as isize))
         }
-        Value::Float(value) if value.is_finite() => {
-            let floored = value.floor();
-            if floored < isize::MIN as f64 || floored > isize::MAX as f64 {
-                return None;
-            }
-            Some(Some(floored as isize))
-        }
-        Value::Float(_) => Some(None),
-        _ => None,
     }
 }
 
+/// Slice bounds are rounded outward and saturate, so huge or infinite bounds
+/// clamp to the ends like jq.
 fn lookup_slice_end_bound_of(value: &Value) -> Option<Option<isize>> {
     match value.untagged() {
-        Value::Integer(value) => isize::try_from(*value).ok().map(Some),
-        Value::Decimal(value) => {
-            let ceiled = value.to_f64_lossy().ceil();
-            if ceiled < isize::MIN as f64 || ceiled > isize::MAX as f64 {
-                return None;
-            }
-            Some(Some(ceiled as isize))
+        Value::Integer(value) => Some(Some(isize::try_from(*value).unwrap_or(if *value < 0 {
+            isize::MIN
+        } else {
+            isize::MAX
+        }))),
+        Value::Null => Some(None),
+        value => {
+            let bound = numeric_to_f64_lossy(value)?;
+            Some((!bound.is_nan()).then(|| bound.ceil() as isize))
         }
-        Value::Float(value) if value.is_finite() => {
-            let ceiled = value.ceil();
-            if ceiled < isize::MIN as f64 || ceiled > isize::MAX as f64 {
-                return None;
-            }
-            Some(Some(ceiled as isize))
-        }
-        Value::Float(_) => Some(None),
-        _ => None,
     }
 }
 
@@ -10503,10 +8736,7 @@ fn bind_pattern(
                 }
                 Ok(())
             }
-            other => Err(AqError::Query(format!(
-                "cannot index {} with number",
-                kind_name(other)
-            ))),
+            other => Err(index_lookup_error(other, &Value::Integer(0))),
         },
         BindingPattern::Object(fields) => match value {
             Value::Object(object) => {
@@ -10687,7 +8917,7 @@ fn resolve_slice_end(bound: Option<isize>, len: isize) -> isize {
 }
 
 fn kind_name(value: &Value) -> &'static str {
-    match value.untagged() {
+    match value {
         Value::Null => "null",
         Value::Bool(_) => "bool",
         Value::Integer(_) => "integer",
@@ -10699,7 +8929,7 @@ fn kind_name(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => kind_name(value),
     }
 }
 
@@ -10724,10 +8954,10 @@ fn iterate_error(value: &Value) -> AqError {
 }
 
 fn location_value() -> Value {
-    let mut fields = IndexMap::new();
+    let mut fields = IndexMap::default();
     fields.insert("file".to_string(), Value::String("<top-level>".to_string()));
     fields.insert("line".to_string(), Value::Integer(1));
-    Value::Object(fields)
+    Value::object(fields)
 }
 
 fn length_of(value: &Value) -> Result<Value, AqError> {
@@ -10772,14 +9002,14 @@ fn keys_of(value: &Value) -> Result<Value, AqError> {
         Value::Object(values) => {
             let mut keys: Vec<String> = values.keys().cloned().collect();
             keys.sort();
-            Ok(Value::Array(keys.into_iter().map(Value::String).collect()))
+            Ok(Value::array(keys.into_iter().map(Value::String).collect()))
         }
         Value::Array(values) => {
             let mut keys = Vec::with_capacity(values.len());
             for index in 0..values.len() {
                 keys.push(Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)));
             }
-            Ok(Value::Array(keys))
+            Ok(Value::array(keys))
         }
         other => Err(AqError::Query(format!(
             "keys is not defined for {}",
@@ -10790,7 +9020,7 @@ fn keys_of(value: &Value) -> Result<Value, AqError> {
 
 fn keys_unsorted_of(value: &Value) -> Result<Value, AqError> {
     match value.untagged() {
-        Value::Object(values) => Ok(Value::Array(
+        Value::Object(values) => Ok(Value::array(
             values.keys().cloned().map(Value::String).collect(),
         )),
         Value::Array(values) => {
@@ -10798,7 +9028,7 @@ fn keys_unsorted_of(value: &Value) -> Result<Value, AqError> {
             for index in 0..values.len() {
                 keys.push(Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)));
             }
-            Ok(Value::Array(keys))
+            Ok(Value::array(keys))
         }
         other => Err(AqError::Query(format!(
             "keys_unsorted is not defined for {}",
@@ -10860,7 +9090,7 @@ fn add_query_of(
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
-    let mut values = evaluate_query_values(query, input, bindings, context)?.into_iter();
+    let mut values = evaluate_query(query, input, bindings, context)?.into_iter();
     let Some(mut total) = values.next() else {
         return Ok(Value::Null);
     };
@@ -10875,7 +9105,9 @@ fn avg_of(value: &Value) -> Result<Value, AqError> {
     if numbers.is_empty() {
         return Ok(Value::Null);
     }
-    normalize_math_result(numbers.iter().sum::<f64>() / numbers.len() as f64)
+    Ok(normalize_number_value(
+        numbers.iter().sum::<f64>() / numbers.len() as f64,
+    ))
 }
 
 fn median_of(value: &Value) -> Result<Value, AqError> {
@@ -10887,9 +9119,11 @@ fn median_of(value: &Value) -> Result<Value, AqError> {
 
     let middle = numbers.len() / 2;
     if numbers.len() % 2 == 1 {
-        normalize_math_result(numbers[middle])
+        Ok(normalize_number_value(numbers[middle]))
     } else {
-        normalize_math_result((numbers[middle - 1] + numbers[middle]) / 2.0)
+        Ok(normalize_number_value(
+            (numbers[middle - 1] + numbers[middle]) / 2.0,
+        ))
     }
 }
 
@@ -10905,7 +9139,7 @@ fn stddev_of(value: &Value) -> Result<Value, AqError> {
         .map(|value| (value - mean).powi(2))
         .sum::<f64>()
         / numbers.len() as f64;
-    normalize_math_result(variance.sqrt())
+    Ok(normalize_number_value(variance.sqrt()))
 }
 
 fn percentile_of(
@@ -10925,11 +9159,11 @@ fn percentile_of(
     let lower = rank.floor() as usize;
     let upper = rank.ceil() as usize;
     if lower == upper {
-        normalize_math_result(numbers[lower])
+        Ok(normalize_number_value(numbers[lower]))
     } else {
         let weight = rank - lower as f64;
         let value = numbers[lower] * (1.0 - weight) + numbers[upper] * weight;
-        normalize_math_result(value)
+        Ok(normalize_number_value(value))
     }
 }
 
@@ -10941,7 +9175,7 @@ fn histogram_of(
 ) -> Result<Value, AqError> {
     let numbers = numeric_array_values("histogram", input)?;
     if numbers.is_empty() {
-        return Ok(Value::Array(Vec::new()));
+        return Ok(Value::array(Vec::new()));
     }
     if numbers.iter().any(|value| !value.is_finite()) {
         return Err(AqError::Query(
@@ -10962,7 +9196,7 @@ fn histogram_of(
         .unwrap_or(0.0);
 
     if min.total_cmp(&max).is_eq() {
-        return Ok(Value::Array(vec![histogram_bucket_value(
+        return Ok(Value::array(vec![histogram_bucket_value(
             min,
             max,
             numbers.len(),
@@ -10971,7 +9205,7 @@ fn histogram_of(
 
     let width = (max - min) / bins as f64;
     if !width.is_finite() || width <= 0.0 {
-        return Ok(Value::Array(vec![histogram_bucket_value(
+        return Ok(Value::array(vec![histogram_bucket_value(
             min,
             max,
             numbers.len(),
@@ -11005,11 +9239,11 @@ fn histogram_of(
         };
         buckets.push(histogram_bucket_value(start, end, count));
     }
-    Ok(Value::Array(buckets))
+    Ok(Value::array(buckets))
 }
 
 fn builtins_of() -> Value {
-    Value::Array(
+    Value::array(
         SUPPORTED_BUILTINS
             .iter()
             .map(|name| Value::String((*name).to_string()))
@@ -11039,7 +9273,7 @@ fn module_meta_of(input: &Value, options: &ParseOptions) -> Result<Value, AqErro
     Ok(query
         .module_info
         .unwrap_or(ModuleInfo {
-            metadata: IndexMap::new(),
+            metadata: IndexMap::default(),
             deps: Vec::new(),
             defs: Vec::new(),
         })
@@ -11047,11 +9281,11 @@ fn module_meta_of(input: &Value, options: &ParseOptions) -> Result<Value, AqErro
 }
 
 fn env_of() -> Value {
-    let mut values = IndexMap::new();
+    let mut values = IndexMap::default();
     for (key, value) in std::env::vars() {
         values.insert(key, Value::String(value));
     }
-    Value::Object(values)
+    Value::object(values)
 }
 
 fn debug_of(
@@ -11148,8 +9382,8 @@ fn in_query_of(
     context: &EvaluationContext,
 ) -> Result<bool, AqError> {
     Ok(evaluate_query(stream_query, input, bindings, context)?
-        .into_iter()
-        .any(|frame| frame.value == *input))
+        .iter()
+        .any(|value| value == input))
 }
 
 fn in_source_of(
@@ -11161,7 +9395,6 @@ fn in_source_of(
 ) -> Result<bool, AqError> {
     let source_values: Vec<_> = evaluate_query(source_query, input, bindings, context)?
         .into_iter()
-        .map(|frame| frame.value)
         .collect();
     if source_values.is_empty() {
         return Ok(false);
@@ -11169,7 +9402,6 @@ fn in_source_of(
 
     let stream_values: Vec<_> = evaluate_query(stream_query, input, bindings, context)?
         .into_iter()
-        .map(|frame| frame.value)
         .collect();
     Ok(source_values
         .into_iter()
@@ -11223,9 +9455,9 @@ fn last_of(value: &Value) -> Result<Value, AqError> {
 fn reverse_of(value: &Value) -> Result<Value, AqError> {
     match value.untagged() {
         Value::Array(values) => {
-            let mut reversed = values.clone();
+            let mut reversed = values.to_vec();
             reversed.reverse();
-            Ok(Value::Array(reversed))
+            Ok(Value::array(reversed))
         }
         Value::String(value) => Ok(Value::String(value.chars().rev().collect())),
         other => Err(AqError::Query(format!(
@@ -11270,18 +9502,18 @@ fn transpose_of(value: &Value) -> Result<Value, AqError> {
                 }
             }
         }
-        out.push(Value::Array(values));
+        out.push(Value::array(values));
     }
 
-    Ok(Value::Array(out))
+    Ok(Value::array(out))
 }
 
 fn sort_of(value: &Value) -> Result<Value, AqError> {
     match value.untagged() {
         Value::Array(values) => {
-            let mut sorted = values.clone();
-            sorted.sort_by(compare_sort_values);
-            Ok(Value::Array(sorted))
+            let mut sorted = values.to_vec();
+            sort_by_jq_order(&mut sorted, |value| value)?;
+            Ok(Value::array(sorted))
         }
         other => Err(AqError::Query(format!(
             "sort is not defined for {}",
@@ -11321,10 +9553,10 @@ fn max_of(value: &Value) -> Result<Value, AqError> {
 fn unique_of(value: &Value) -> Result<Value, AqError> {
     match value {
         Value::Array(values) => {
-            let mut unique = values.clone();
-            unique.sort_by(compare_sort_values);
+            let mut unique = values.to_vec();
+            sort_by_jq_order(&mut unique, |value| value)?;
             unique.dedup();
-            Ok(Value::Array(unique))
+            Ok(Value::array(unique))
         }
         other => Err(AqError::Query(format!(
             "unique is not defined for {}",
@@ -11337,10 +9569,10 @@ fn flatten_of(value: &Value) -> Result<Value, AqError> {
     match value {
         Value::Array(values) => {
             let mut flattened = Vec::new();
-            for value in values {
+            for value in values.iter() {
                 flatten_value(value, &mut flattened);
             }
-            Ok(Value::Array(flattened))
+            Ok(Value::array(flattened))
         }
         other => Err(AqError::Query(format!(
             "flatten is not defined for {}",
@@ -11392,6 +9624,7 @@ fn fabs_of(value: &Value) -> Result<Value, AqError> {
             Some(value) => Ok(Value::Integer(value)),
             None => Ok(Value::Float((*value as f64).abs())),
         },
+        Value::Float(value) if *value == 0.0 => Ok(Value::Float(*value)),
         Value::Float(value) => Ok(normalize_number_value(value.abs())),
         other => Err(AqError::Query(format!(
             "fabs is not defined for {}",
@@ -11412,31 +9645,13 @@ fn abs_of(value: &Value) -> Result<Value, AqError> {
 }
 
 fn sqrt_of(value: &Value) -> Result<Value, AqError> {
-    let value = match value {
-        Value::Integer(value) => {
-            if *value < 0 {
-                return Ok(Value::Null);
-            }
-            let sqrt = (*value as f64).sqrt();
-            return Ok(if sqrt.fract() == 0.0 && sqrt <= i64::MAX as f64 {
-                Value::Integer(sqrt as i64)
-            } else {
-                normalize_number_value(sqrt)
-            });
-        }
-        Value::Decimal(value) => value.to_f64_lossy(),
-        Value::Float(value) => *value,
-        other => {
-            return Err(AqError::Query(format!(
-                "sqrt is not defined for {}",
-                kind_name(other)
-            )));
-        }
-    };
-    if value < 0.0 {
-        return Ok(Value::Null);
+    match numeric_to_f64_lossy(value) {
+        Some(number) => Ok(normalize_number_value(number.sqrt())),
+        None => Err(AqError::Query(format!(
+            "sqrt is not defined for {}",
+            kind_name(value)
+        ))),
     }
-    Ok(normalize_number_value(value.sqrt()))
 }
 
 fn log_of(value: &Value) -> Result<Value, AqError> {
@@ -11492,7 +9707,7 @@ fn pow_of(
 ) -> Result<Value, AqError> {
     let base = evaluate_single_query_number("pow", base, input, bindings, context)?;
     let exponent = evaluate_single_query_number("pow", exponent, input, bindings, context)?;
-    normalize_math_result(base.powf(exponent))
+    Ok(normalize_number_value(base.powf(exponent)))
 }
 
 fn now_of() -> Result<Value, AqError> {
@@ -11502,8 +9717,14 @@ fn now_of() -> Result<Value, AqError> {
     Ok(Value::Float(elapsed.as_secs_f64()))
 }
 
+/// `todate` is `strftime("%Y-%m-%dT%H:%M:%SZ")`, so it also takes
+/// broken-down times.
 fn todate_of(value: &Value) -> Result<Value, AqError> {
-    let seconds = numeric_input_value("todate", value)?.trunc();
+    let Some(seconds) = numeric_to_f64_lossy(value) else {
+        let (datetime, _) = value_to_utc_datetime("strftime/1", value)?;
+        return Ok(Value::String(render_rfc3339_utc_seconds(&datetime)));
+    };
+    let seconds = seconds.trunc();
     if !seconds.is_finite() || seconds < i64::MIN as f64 || seconds > i64::MAX as f64 {
         return Err(AqError::Query("todate input is out of range".to_string()));
     }
@@ -11513,28 +9734,192 @@ fn todate_of(value: &Value) -> Result<Value, AqError> {
     Ok(Value::String(render_rfc3339_utc_seconds(&datetime)))
 }
 
+/// `fromdate`/`fromdateiso8601`: seconds since the epoch for an ISO 8601
+/// datetime, as jq master accepts it (see `parse_iso8601_timestamp`).
 fn fromdate_of(value: &Value) -> Result<Value, AqError> {
-    let timestamp = match value {
-        Value::String(raw) => parse_rfc3339_utc_seconds(raw)
-            .map(|value| value.timestamp())
-            .ok_or_else(|| {
-                AqError::Query(format!(
-                    "date \"{raw}\" does not match format \"{RFC3339_UTC_SECONDS_FORMAT}\""
-                ))
-            })?,
-        Value::DateTime(value) => value.timestamp(),
-        Value::Date(value) => datetime_at_midnight(value)?.timestamp(),
-        other => {
-            return Err(AqError::Query(format!(
-                "fromdate is not defined for {}",
-                kind_name(other)
-            )));
+    let (seconds, fraction) = match value {
+        Value::String(raw) => parse_iso8601_timestamp(raw).ok_or_else(|| {
+            AqError::Query(format!("date \"{raw}\" is not a valid ISO 8601 datetime"))
+        })?,
+        Value::DateTime(value) => (value.timestamp(), 0.0),
+        Value::Date(value) => (datetime_at_midnight(value)?.timestamp(), 0.0),
+        _ => {
+            return Err(AqError::Query(
+                "fromdateiso8601 requires string inputs".to_string(),
+            ));
         }
     };
-    if timestamp < 0 {
-        return Err(AqError::Query("invalid gmtime representation".to_string()));
+    Ok(if fraction == 0.0 {
+        Value::Integer(seconds)
+    } else {
+        Value::Float(seconds as f64 + fraction)
+    })
+}
+
+/// Parses an ISO 8601 datetime into whole seconds since the epoch and a
+/// fraction of a second. Accepted, as in jq master:
+///
+/// - dates in calendar (`2015-03-05`), ordinal (`2015-064`), or week
+///   (`2015-W10-4`) form, extended or basic, with a 4-digit year or a signed
+///   6-digit one;
+/// - an optional time after `T`, `t`, or a space: `hh`, `hh:mm`, or
+///   `hh:mm:ss` (or `hhmm`, `hhmmss` with a basic date), with a `.` or `,`
+///   fraction on the last component, `24:00` as the next midnight, and a
+///   leap second dropped to `:59`;
+/// - an optional zone after a time: `Z`, `±hh`, `±hhmm`, or `±hh:mm`.
+fn parse_iso8601_timestamp(raw: &str) -> Option<(i64, f64)> {
+    let (date, time) = match raw.find(['T', 't', ' ']) {
+        Some(index) => (&raw[..index], Some(&raw[index + 1..])),
+        None => (raw, None),
+    };
+    let (date, extended) = parse_iso8601_date(date)?;
+    let mut seconds = date.and_hms_opt(0, 0, 0)?.and_utc().timestamp();
+    let mut fraction = 0.0;
+    if let Some(time) = time {
+        let (time_seconds, time_fraction) = parse_iso8601_time(time, extended)?;
+        seconds = seconds.checked_add(time_seconds)?;
+        fraction = time_fraction;
     }
-    Ok(Value::Integer(timestamp))
+    Some((seconds, fraction))
+}
+
+/// A date and whether it used the extended (`-`) form.
+fn parse_iso8601_date(date: &str) -> Option<(NaiveDate, bool)> {
+    let (year, rest) = match date.as_bytes().first()? {
+        b'+' | b'-' => {
+            let digits = date.get(1..7)?;
+            let year = iso8601_digits(digits)?;
+            let year = if date.starts_with('-') { -year } else { year };
+            (year, &date[7..])
+        }
+        _ => (iso8601_digits(date.get(..4)?)?, &date[4..]),
+    };
+    let year = i32::try_from(year).ok()?;
+    let (rest, extended) = match rest.strip_prefix('-') {
+        Some(rest) => (rest, true),
+        None => (rest, false),
+    };
+    let parsed = if let Some(week) = rest.strip_prefix(['W', 'w']) {
+        let (week, day) = if extended {
+            let (week, day) = week.split_once('-')?;
+            (week, day)
+        } else {
+            (week.get(..2)?, week.get(2..)?)
+        };
+        if week.len() != 2 || day.len() != 1 {
+            return None;
+        }
+        let weekday = match iso8601_digits(day)? {
+            1 => chrono::Weekday::Mon,
+            2 => chrono::Weekday::Tue,
+            3 => chrono::Weekday::Wed,
+            4 => chrono::Weekday::Thu,
+            5 => chrono::Weekday::Fri,
+            6 => chrono::Weekday::Sat,
+            7 => chrono::Weekday::Sun,
+            _ => return None,
+        };
+        NaiveDate::from_isoywd_opt(year, u32::try_from(iso8601_digits(week)?).ok()?, weekday)
+    } else if rest.len() == 3 {
+        NaiveDate::from_yo_opt(year, u32::try_from(iso8601_digits(rest)?).ok()?)
+    } else {
+        let (month, day) = if extended {
+            rest.split_once('-')?
+        } else {
+            (rest.get(..2)?, rest.get(2..)?)
+        };
+        if month.len() != 2 || day.len() != 2 {
+            return None;
+        }
+        NaiveDate::from_ymd_opt(
+            year,
+            u32::try_from(iso8601_digits(month)?).ok()?,
+            u32::try_from(iso8601_digits(day)?).ok()?,
+        )
+    };
+    Some((parsed?, extended))
+}
+
+/// A time of day, with its zone, as seconds past midnight UTC (which may fall
+/// outside one day) and a fraction of a second.
+fn parse_iso8601_time(time: &str, extended_date: bool) -> Option<(i64, f64)> {
+    let zone_start = time.find(['Z', 'z', '+', '-']).unwrap_or(time.len());
+    let (clock, zone) = time.split_at(zone_start);
+    let (clock, fraction) = match clock.find(['.', ',']) {
+        Some(index) => {
+            let digits = &clock[index + 1..];
+            iso8601_digits(digits)?;
+            let fraction: f64 = format!("0.{digits}").parse().ok()?;
+            (&clock[..index], fraction)
+        }
+        None => (clock, 0.0),
+    };
+    // Hours alone fit either form; anything longer must match the date's.
+    let parts: Vec<&str> = if clock.len() > 2 && extended_date {
+        clock.split(':').collect()
+    } else if clock.contains(':') {
+        return None;
+    } else {
+        (0..clock.len())
+            .step_by(2)
+            .map(|start| clock.get(start..start + 2))
+            .collect::<Option<_>>()?
+    };
+    if parts.is_empty() || parts.len() > 3 || parts.iter().any(|part| part.len() != 2) {
+        return None;
+    }
+    let mut values = [0i64; 3];
+    for (slot, part) in values.iter_mut().zip(&parts) {
+        *slot = iso8601_digits(part)?;
+    }
+    let [hours, minutes, mut seconds] = values;
+    if hours == 24 {
+        if minutes != 0 || seconds != 0 || fraction != 0.0 {
+            return None;
+        }
+    } else if hours > 23 || minutes > 59 || seconds > 60 {
+        return None;
+    }
+    if seconds == 60 {
+        seconds = 59;
+    }
+    // A fraction belongs to the last component given.
+    let unit = [3600.0, 60.0, 1.0][parts.len() - 1];
+    let fraction_seconds = fraction * unit;
+    let whole = fraction_seconds.trunc();
+    let mut total = hours * 3600 + minutes * 60 + seconds + whole as i64;
+    total -= parse_iso8601_zone(zone)?;
+    Some((total, fraction_seconds - whole))
+}
+
+/// A zone designator's offset from UTC in seconds. No designator means UTC.
+fn parse_iso8601_zone(zone: &str) -> Option<i64> {
+    let (sign, offset) = match zone.as_bytes().first() {
+        None => return Some(0),
+        Some(b'Z' | b'z') if zone.len() == 1 => return Some(0),
+        Some(b'+') => (1, &zone[1..]),
+        Some(b'-') => (-1, &zone[1..]),
+        _ => return None,
+    };
+    let (hours, minutes) = match offset.len() {
+        2 => (offset, "00"),
+        4 => offset.split_at(2),
+        5 if offset.as_bytes()[2] == b':' => (&offset[..2], &offset[3..]),
+        _ => return None,
+    };
+    let (hours, minutes) = (iso8601_digits(hours)?, iso8601_digits(minutes)?);
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
+}
+
+/// A non-empty run of ASCII digits.
+fn iso8601_digits(digits: &str) -> Option<i64> {
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 fn to_datetime_of(value: &Value) -> Result<Value, AqError> {
@@ -11551,24 +9936,70 @@ fn to_datetime_of(value: &Value) -> Result<Value, AqError> {
     }
 }
 
+fn localtime_of(value: &Value) -> Result<Value, AqError> {
+    let (datetime, nanos) = value_to_utc_datetime("localtime", value)?;
+    let local = datetime
+        .with_timezone(&chrono::Local)
+        .naive_local()
+        .and_utc();
+    Ok(parsed_datetime_value(&local, nanos))
+}
+
 fn gmtime_of(value: &Value) -> Result<Value, AqError> {
     let (datetime, nanos) = value_to_utc_datetime("gmtime", value)?;
     Ok(parsed_datetime_value(&datetime, nanos))
 }
 
+/// jq's `mktime` is `timegm` over the broken-down time: fields are truncated
+/// to integers, missing ones default to 0, and out-of-range fields roll over.
 fn mktime_of(value: &Value) -> Result<Value, AqError> {
-    let (datetime, nanos) = parsed_datetime_input("mktime", value)?;
-    Ok(mktime_output_value(&datetime, nanos))
+    let items = match value.untagged() {
+        Value::Array(items) => items,
+        Value::DateTime(_) | Value::Date(_) => {
+            let (datetime, nanos) = parsed_datetime_input("mktime", value)?;
+            return Ok(mktime_output_value(&datetime, nanos));
+        }
+        _ => return Err(AqError::Query("mktime requires array inputs".to_string())),
+    };
+    let mut fields = [0i64; 6];
+    for (field, item) in fields.iter_mut().zip(items.iter()) {
+        let number = numeric_to_f64_lossy(item)
+            .ok_or_else(|| AqError::Query("mktime requires parsed datetime inputs".to_string()))?;
+        *field = number as i64;
+    }
+    let [year, month, day, hour, minute, second] = fields;
+    timegm_seconds(year, month, day, hour, minute, second)
+        .map(Value::Integer)
+        .ok_or_else(|| AqError::Query("mktime input is out of range".to_string()))
 }
 
-fn strptime_mktime_of(input: &Value, format: &str) -> Result<Value, AqError> {
-    let Value::String(raw) = input.untagged() else {
-        return Err(AqError::Query(
-            "strptime/1 requires string inputs".to_string(),
-        ));
-    };
-    let (datetime, nanos) = parse_strptime_datetime(raw, format)?;
-    Ok(mktime_output_value(&datetime, nanos))
+/// Seconds since the epoch for a UTC civil time, normalizing out-of-range
+/// months, days, hours, minutes and seconds like `timegm`. `month` is 0-based.
+fn timegm_seconds(
+    year: i64,
+    month: i64,
+    day: i64,
+    hour: i64,
+    minute: i64,
+    second: i64,
+) -> Option<i64> {
+    let months = year.checked_mul(12)?.checked_add(month)?;
+    let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+    // Days from civil, after Howard Hinnant's algorithm.
+    let shifted_year = if month <= 2 { year - 1 } else { year };
+    let era = shifted_year.div_euclid(400);
+    let year_of_era = shifted_year.rem_euclid(400);
+    let month_index = (month + 9) % 12;
+    let day_of_year = (153 * month_index + 2) / 5;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(day_of_era - 719_468)?
+        .checked_add(day.checked_sub(1)?)?;
+    days.checked_mul(86_400)?
+        .checked_add(hour.checked_mul(3_600)?)?
+        .checked_add(minute.checked_mul(60)?)?
+        .checked_add(second)
 }
 
 fn mktime_output_value(datetime: &chrono::DateTime<chrono::Utc>, nanos: u32) -> Value {
@@ -11598,23 +10029,76 @@ fn strftime_of(
         return Ok(vec![if format == RFC3339_UTC_SECONDS_FORMAT {
             Value::String(render_rfc3339_utc_seconds(&datetime))
         } else {
-            Value::String(datetime.format(format).to_string())
+            render_strftime("strftime/1", &datetime, format)?
         }]);
     }
 
     let (datetime, _) = value_to_utc_datetime("strftime/1", input)?;
-    Ok(
-        evaluate_time_format_arguments("strftime/1", format_expr, input, bindings, context)?
-            .into_iter()
-            .map(|format| {
-                if format == RFC3339_UTC_SECONDS_FORMAT {
-                    Value::String(render_rfc3339_utc_seconds(&datetime))
-                } else {
-                    Value::String(datetime.format(&format).to_string())
-                }
-            })
-            .collect(),
-    )
+    evaluate_time_format_arguments("strftime/1", format_expr, input, bindings, context)?
+        .into_iter()
+        .map(|format| {
+            if format == RFC3339_UTC_SECONDS_FORMAT {
+                Ok(Value::String(render_rfc3339_utc_seconds(&datetime)))
+            } else {
+                render_strftime("strftime/1", &datetime, &format)
+            }
+        })
+        .collect()
+}
+
+/// Formats like C `strftime`: an unknown conversion such as `%Q` is printed
+/// as written, and, as in jq, a result of `format.len() + 100` bytes or more
+/// is an error.
+fn render_strftime<Tz: chrono::TimeZone>(
+    name: &str,
+    datetime: &chrono::DateTime<Tz>,
+    format: &str,
+) -> Result<Value, AqError>
+where
+    Tz::Offset: std::fmt::Display,
+{
+    let has_unknown = chrono::format::StrftimeItems::new(format)
+        .any(|item| matches!(item, chrono::format::Item::Error));
+    let escaped = if has_unknown {
+        Cow::Owned(escape_unknown_strftime_conversions(format))
+    } else {
+        Cow::Borrowed(format)
+    };
+    let mut rendered = String::new();
+    write!(rendered, "{}", datetime.format(&escaped))
+        .map_err(|_| AqError::Query(format!("{name}: invalid format")))?;
+    if rendered.len() >= format.len() + 100 {
+        return Err(AqError::Query(format!("{name}: result too long")));
+    }
+    Ok(Value::String(rendered))
+}
+
+/// Rewrites each conversion chrono rejects as literal text (`%Q` -> `%%Q`).
+fn escape_unknown_strftime_conversions(format: &str) -> String {
+    let mut escaped = String::with_capacity(format.len() + 8);
+    let mut rest = format;
+    while let Some(start) = rest.find('%') {
+        escaped.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let modifiers = after
+            .find(|c: char| !matches!(c, '-' | '_' | '#' | '.' | ':' | '0'..='9'))
+            .unwrap_or(after.len());
+        let end = after[modifiers..]
+            .chars()
+            .next()
+            .map_or(modifiers, |c| modifiers + c.len_utf8());
+        let conversion = &rest[start..start + 1 + end];
+        if chrono::format::StrftimeItems::new(conversion)
+            .any(|item| matches!(item, chrono::format::Item::Error))
+        {
+            escaped.push_str(&conversion.replace('%', "%%"));
+        } else {
+            escaped.push_str(conversion);
+        }
+        rest = &rest[start + 1 + end..];
+    }
+    escaped.push_str(rest);
+    escaped
 }
 
 fn render_parsed_datetime_input_rfc3339_seconds(
@@ -11700,15 +10184,13 @@ fn strflocaltime_of(
     let (datetime, _) = value_to_utc_datetime("strflocaltime/1", input)?;
     let local = datetime.with_timezone(&chrono::Local);
     if let Some(format) = literal_time_format_argument(format_expr) {
-        return Ok(vec![Value::String(local.format(format).to_string())]);
+        return Ok(vec![render_strftime("strflocaltime/1", &local, format)?]);
     }
 
-    Ok(
-        evaluate_time_format_arguments("strflocaltime/1", format_expr, input, bindings, context)?
-            .into_iter()
-            .map(|format| Value::String(local.format(&format).to_string()))
-            .collect(),
-    )
+    evaluate_time_format_arguments("strflocaltime/1", format_expr, input, bindings, context)?
+        .into_iter()
+        .map(|format| render_strftime("strflocaltime/1", &local, &format))
+        .collect()
 }
 
 fn strptime_of(
@@ -12103,7 +10585,7 @@ fn parsed_datetime_value(datetime: &chrono::DateTime<chrono::Utc>, nanos: u32) -
         Value::Float(f64::from(datetime.second()) + f64::from(nanos) / 1_000_000_000.0)
     };
 
-    Value::Array(vec![
+    Value::array(vec![
         Value::Integer(i64::from(datetime.year())),
         Value::Integer(i64::from(datetime.month0())),
         Value::Integer(i64::from(datetime.day())),
@@ -12117,7 +10599,7 @@ fn parsed_datetime_value(datetime: &chrono::DateTime<chrono::Utc>, nanos: u32) -
 
 fn unary_math_of(name: &str, value: &Value, op: impl FnOnce(f64) -> f64) -> Result<Value, AqError> {
     let value = numeric_input_value(name, value)?;
-    normalize_math_result(op(value))
+    Ok(normalize_number_value(op(value)))
 }
 
 fn numeric_input_value(name: &str, value: &Value) -> Result<f64, AqError> {
@@ -12130,19 +10612,6 @@ fn numeric_input_value(name: &str, value: &Value) -> Result<f64, AqError> {
             kind_name(other)
         ))),
     }
-}
-
-fn normalize_math_result(value: f64) -> Result<Value, AqError> {
-    if value.is_nan() {
-        return Ok(Value::Null);
-    }
-    if value == f64::INFINITY {
-        return Ok(Value::Float(f64::MAX));
-    }
-    if value == f64::NEG_INFINITY {
-        return Ok(Value::Float(-f64::MAX));
-    }
-    Ok(normalize_number_value(value))
 }
 
 fn numeric_array_values(name: &str, value: &Value) -> Result<Vec<f64>, AqError> {
@@ -12303,15 +10772,16 @@ fn split_of(
             context,
         )?;
         if let Some(parts) = simple_regex_split_values(value, &pattern, &flags) {
-            return Ok(Value::Array(parts));
+            return Ok(Value::array(parts));
         }
-        let (regex, behavior) =
+        let (compiled, behavior) =
             compile_regex_with_flags_cached("split", &pattern, &flags, context)?;
-        return Ok(Value::Array(regex_split_values(
+        let regex = compiled.for_text(value);
+        return Ok(Value::array(regex_split_values(
             value,
-            &regex,
+            regex,
             behavior.no_empty,
-        )));
+        )?));
     }
     let delimiter =
         evaluate_single_query_string_cow("split", pattern_query, input, bindings, context)?;
@@ -12340,8 +10810,10 @@ fn splits_of(
     if let Some(parts) = simple_regex_split_values(value, &pattern, &flags) {
         return Ok(parts);
     }
-    let (regex, behavior) = compile_regex_with_flags_cached("splits", &pattern, &flags, context)?;
-    Ok(regex_split_values(value, &regex, behavior.no_empty))
+    let (compiled, behavior) =
+        compile_regex_with_flags_cached("splits", &pattern, &flags, context)?;
+    let regex = compiled.for_text(value);
+    regex_split_values(value, regex, behavior.no_empty)
 }
 
 fn split_on_empty_pattern(value: &str) -> Vec<Value> {
@@ -12356,7 +10828,7 @@ fn split_on_empty_pattern(value: &str) -> Vec<Value> {
 
 fn split_literal_string_value(value: &str, delimiter: &str) -> Value {
     if delimiter.is_empty() {
-        return Value::Array(
+        return Value::array(
             value
                 .chars()
                 .map(|ch| Value::String(ch.to_string()))
@@ -12364,7 +10836,7 @@ fn split_literal_string_value(value: &str, delimiter: &str) -> Value {
         );
     }
 
-    Value::Array(
+    Value::array(
         value
             .split(delimiter)
             .map(|part| Value::String(part.to_string()))
@@ -12416,7 +10888,7 @@ fn evaluate_regex_argument(
     input: &Value,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<(Regex, RegexBehavior), AqError> {
+) -> Result<RegexCacheEntry, AqError> {
     let (pattern, flags) =
         evaluate_regex_pattern_and_flags(name, regex_query, flags_query, input, bindings, context)?;
     compile_regex_with_flags_cached(name, &pattern, &flags, context)
@@ -12456,10 +10928,13 @@ fn for_each_regex_capture<'a, F>(
     mut visit: F,
 ) -> Result<(), AqError>
 where
-    F: FnMut(regex::Captures<'a>) -> Result<bool, AqError>,
+    F: FnMut(RegexCaptures<'a>) -> Result<bool, AqError>,
 {
     let mut search_start = 0usize;
-    while let Some(captures) = regex.captures_at(input, search_start) {
+    while let Some(captures) = regex
+        .captures_from_pos(input, search_start)
+        .map_err(regex_runtime_error)?
+    {
         let matched = captures.get(0).ok_or_else(|| {
             AqError::Query("internal error: regex match missing full capture".to_string())
         })?;
@@ -12486,10 +10961,11 @@ where
     Ok(())
 }
 
-fn regex_split_values(value: &str, regex: &Regex, no_empty: bool) -> Vec<Value> {
+fn regex_split_values(value: &str, regex: &Regex, no_empty: bool) -> Result<Vec<Value>, AqError> {
     let mut parts = Vec::new();
     let mut last_end = 0usize;
     for matched in regex.find_iter(value) {
+        let matched = matched.map_err(regex_runtime_error)?;
         if no_empty && matched.start() == matched.end() {
             continue;
         }
@@ -12497,7 +10973,13 @@ fn regex_split_values(value: &str, regex: &Regex, no_empty: bool) -> Vec<Value> 
         last_end = matched.end();
     }
     parts.push(Value::String(value[last_end..].to_string()));
-    parts
+    Ok(parts)
+}
+
+/// A regex that failed while matching, such as by exceeding the backtracking
+/// limit of a pattern that needs look-around or backreferences.
+fn regex_runtime_error(error: fancy_regex::Error) -> AqError {
+    AqError::Query(format!("regex match failed: {error}"))
 }
 
 fn simple_regex_split_values(value: &str, pattern: &str, flags: &str) -> Option<Vec<Value>> {
@@ -12620,14 +11102,11 @@ fn ascii_byte_matches_regex_repeated(byte: u8, repeated: u8, case_insensitive: b
     }
 }
 
-fn extract_positive_lookahead_pattern(pattern: &str) -> Option<&str> {
-    pattern
-        .strip_prefix("(?=")
-        .and_then(|pattern| pattern.strip_suffix(')'))
-}
-
-fn named_capture_object(regex: &Regex, captures: &regex::Captures<'_>) -> Value {
-    let mut object = IndexMap::with_capacity(regex.captures_len().saturating_sub(1));
+fn named_capture_object(regex: &Regex, captures: &RegexCaptures<'_>) -> Value {
+    let mut object = IndexMap::with_capacity_and_hasher(
+        regex.captures_len().saturating_sub(1),
+        Default::default(),
+    );
     for (name, capture) in regex.capture_names().skip(1).zip(captures.iter().skip(1)) {
         let Some(name) = name else {
             continue;
@@ -12637,7 +11116,7 @@ fn named_capture_object(regex: &Regex, captures: &regex::Captures<'_>) -> Value 
             .unwrap_or(Value::Null);
         object.insert(name.to_string(), captured);
     }
-    Value::Object(object)
+    Value::object(object)
 }
 
 fn test_of(
@@ -12648,28 +11127,31 @@ fn test_of(
     context: &EvaluationContext,
 ) -> Result<bool, AqError> {
     let value = expect_string_input("test", input)?;
-    let (regex, behavior) =
+    let (compiled, behavior) =
         evaluate_regex_argument("test", regex_query, flags_query, input, bindings, context)?;
+    let regex = compiled.for_text(value);
     if !behavior.no_empty {
-        return Ok(regex.is_match(value));
+        return regex.is_match(value).map_err(regex_runtime_error);
     }
     let mut matched = false;
-    for_each_regex_capture(&regex, value, behavior.no_empty, |_| {
+    for_each_regex_capture(regex, value, behavior.no_empty, |_| {
         matched = true;
         Ok(false)
     })?;
     Ok(matched)
 }
 
+/// `capture(re; flags)`: one object of named captures per match, so no match
+/// yields no output and the `g` flag yields one object per match.
 fn capture_of(
     input: &Value,
     regex_query: &Query,
     flags_query: Option<&Query>,
     bindings: &Bindings,
     context: &EvaluationContext,
-) -> Result<Value, AqError> {
+) -> Result<Vec<Value>, AqError> {
     let value = expect_string_input("capture", input)?;
-    let (regex, behavior) = evaluate_regex_argument(
+    let (compiled, behavior) = evaluate_regex_argument(
         "capture",
         regex_query,
         flags_query,
@@ -12677,18 +11159,13 @@ fn capture_of(
         bindings,
         context,
     )?;
-    if !behavior.no_empty {
-        if let Some(captures) = regex.captures(value) {
-            return Ok(named_capture_object(&regex, &captures));
-        }
-        return Err(AqError::Query("capture did not match input".to_string()));
-    }
-    let mut captured = None;
-    for_each_regex_capture(&regex, value, behavior.no_empty, |captures| {
-        captured = Some(named_capture_object(&regex, &captures));
-        Ok(false)
+    let regex = compiled.for_text(value);
+    let mut out = Vec::new();
+    for_each_regex_capture(regex, value, behavior.no_empty, |captures| {
+        out.push(named_capture_object(regex, &captures));
+        Ok(behavior.global)
     })?;
-    captured.ok_or_else(|| AqError::Query("capture did not match input".to_string()))
+    Ok(out)
 }
 
 fn match_of(
@@ -12699,18 +11176,20 @@ fn match_of(
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
     let value = expect_string_input("match", input)?;
-    let (regex, behavior) =
+    let (compiled, behavior) =
         evaluate_regex_argument("match", regex_query, flags_query, input, bindings, context)?;
+    let regex = compiled.for_text(value);
     if !behavior.global && !behavior.no_empty {
         return regex
             .captures(value)
-            .map(|captures| regex_match_value(value, &regex, &captures))
+            .map_err(regex_runtime_error)?
+            .map(|captures| regex_match_value(value, regex, &captures))
             .transpose()
             .map(|value| value.into_iter().collect());
     }
     let mut out = Vec::new();
-    for_each_regex_capture(&regex, value, behavior.no_empty, |captures| {
-        out.push(regex_match_value(value, &regex, &captures)?);
+    for_each_regex_capture(regex, value, behavior.no_empty, |captures| {
+        out.push(regex_match_value(value, regex, &captures)?);
         Ok(behavior.global)
     })?;
     Ok(out)
@@ -12724,10 +11203,11 @@ fn scan_of(
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
     let value = expect_string_input("scan", input)?;
-    let (regex, behavior) =
+    let (compiled, behavior) =
         evaluate_regex_argument("scan", regex_query, flags_query, input, bindings, context)?;
+    let regex = compiled.for_text(value);
     let mut out = Vec::new();
-    for_each_regex_capture(&regex, value, behavior.no_empty, |captures| {
+    for_each_regex_capture(regex, value, behavior.no_empty, |captures| {
         out.push(regex_scan_value(&captures));
         Ok(true)
     })?;
@@ -12746,107 +11226,6 @@ struct RegexReplaceSpec<'a> {
     replacement_query: &'a Query,
     flags_query: Option<&'a Query>,
     global: bool,
-}
-
-fn regex_positive_lookahead_replace_of(
-    spec: &RegexReplaceSpec<'_>,
-    value: &str,
-    inner_pattern: &str,
-    flags: &str,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<Vec<Value>, AqError> {
-    let (regex, behavior) =
-        compile_regex_with_flags_cached(spec.name, inner_pattern, flags, context)?;
-    let replace_all = spec.global || behavior.global;
-    let mut outputs = vec![String::new()];
-    let mut matched_any = false;
-    let mut any_replacement = false;
-    let mut last_end = 0usize;
-    let mut search_start = 0usize;
-
-    while search_start <= value.len() {
-        let Some(captures) = regex.captures_at(value, search_start) else {
-            break;
-        };
-        let matched = captures.get(0).ok_or_else(|| {
-            AqError::Query("internal error: regex replacement missing full capture".to_string())
-        })?;
-        if matched.start() != search_start {
-            search_start = matched.start();
-            continue;
-        }
-        if behavior.no_empty {
-            let Some(next_start) = next_regex_search_start(value, search_start) else {
-                break;
-            };
-            search_start = next_start;
-            continue;
-        }
-
-        let literal = &value[last_end..search_start];
-        for output in &mut outputs {
-            output.push_str(literal);
-        }
-
-        let replacement_input = named_capture_object(&regex, &captures);
-        let replacements = evaluate_query(
-            spec.replacement_query,
-            &replacement_input,
-            bindings,
-            context,
-        )?
-        .into_iter()
-        .map(|frame| frame.value)
-        .collect::<Vec<_>>();
-        if !replacements.is_empty() {
-            any_replacement = true;
-        }
-
-        let branch_count = outputs.len().max(replacements.len());
-        let mut next_outputs = Vec::with_capacity(branch_count);
-        for index in 0..branch_count {
-            let base = outputs
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| literal.to_string());
-            if let Some(replacement) = replacements.get(index) {
-                let combined = value_add(&Value::String(base), replacement)?;
-                match combined {
-                    Value::String(rendered) => next_outputs.push(rendered),
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "{} replacement produced {}, expected string-like output",
-                            spec.name,
-                            kind_name(&other)
-                        )));
-                    }
-                }
-            } else {
-                next_outputs.push(base);
-            }
-        }
-        outputs = next_outputs;
-        last_end = search_start;
-        matched_any = true;
-        if !replace_all {
-            break;
-        }
-        let Some(next_start) = next_regex_search_start(value, search_start) else {
-            break;
-        };
-        search_start = next_start;
-    }
-
-    if matched_any && !any_replacement {
-        return Ok(vec![Value::String(value.to_string())]);
-    }
-
-    let suffix = &value[last_end..];
-    for output in &mut outputs {
-        output.push_str(suffix);
-    }
-    Ok(outputs.into_iter().map(Value::String).collect())
 }
 
 fn regex_replace_of(
@@ -12873,40 +11252,26 @@ fn regex_replace_of(
             return Ok(vec![Value::String(replaced)]);
         }
     }
-    let (regex, behavior) =
-        match compile_regex_with_flags_cached(spec.name, &pattern, &flags, context) {
-            Ok(compiled) => compiled,
-            Err(error) => {
-                let Some(inner_pattern) = extract_positive_lookahead_pattern(&pattern) else {
-                    return Err(error);
-                };
-                return regex_positive_lookahead_replace_of(
-                    spec,
-                    value,
-                    inner_pattern,
-                    &flags,
-                    bindings,
-                    context,
-                );
-            }
-        };
+    let (compiled, behavior) =
+        compile_regex_with_flags_cached(spec.name, &pattern, &flags, context)?;
+    let regex = compiled.for_text(value);
     let replace_all = spec.global || behavior.global;
     if let Some(replacement) =
         constant_string_query_value(spec.replacement_query, bindings, context)?
     {
         return Ok(vec![Value::String(regex_replace_constant_string(
             value,
-            &regex,
+            regex,
             behavior.no_empty,
             &replacement,
             replace_all,
-        ))]);
+        )?)]);
     }
     let mut outputs = vec![String::new()];
     let mut matched_any = false;
     let mut any_replacement = false;
     let mut last_end = 0usize;
-    for_each_regex_capture(&regex, value, behavior.no_empty, |captures| {
+    for_each_regex_capture(regex, value, behavior.no_empty, |captures| {
         let matched = captures.get(0).ok_or_else(|| {
             AqError::Query("internal error: regex replacement missing full capture".to_string())
         })?;
@@ -12916,11 +11281,11 @@ fn regex_replace_of(
         }
 
         let replacements = if let Some(replacements) =
-            simple_regex_replacement_query_values(spec.replacement_query, &regex, &captures)?
+            simple_regex_replacement_query_values(spec.replacement_query, regex, &captures)?
         {
             replacements
         } else {
-            let replacement_input = named_capture_object(&regex, &captures);
+            let replacement_input = named_capture_object(regex, &captures);
             evaluate_query(
                 spec.replacement_query,
                 &replacement_input,
@@ -12928,7 +11293,6 @@ fn regex_replace_of(
                 context,
             )?
             .into_iter()
-            .map(|frame| frame.value)
             .collect::<Vec<_>>()
         };
         if !replacements.is_empty() {
@@ -12978,7 +11342,7 @@ fn regex_replace_of(
 fn simple_regex_replacement_query_values(
     query: &Query,
     regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &RegexCaptures<'_>,
 ) -> Result<Option<Vec<Value>>, AqError> {
     if !query.functions.is_empty() || !query.imported_values.is_empty() {
         return Ok(None);
@@ -12999,7 +11363,7 @@ fn simple_regex_replacement_query_values(
 fn simple_regex_replacement_expr_value(
     expr: &Expr,
     regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &RegexCaptures<'_>,
 ) -> Result<Option<String>, AqError> {
     match expr {
         Expr::Literal(Value::String(value)) => Ok(Some(value.clone())),
@@ -13030,7 +11394,7 @@ fn simple_regex_replacement_expr_value(
 fn simple_regex_replacement_query_part_value(
     query: &Query,
     regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &RegexCaptures<'_>,
 ) -> Result<Option<Value>, AqError> {
     if !query.functions.is_empty() || !query.imported_values.is_empty() {
         return Ok(None);
@@ -13059,7 +11423,7 @@ fn simple_regex_replacement_query_part_value(
 fn simple_named_capture_path_value(
     path: &PathExpr,
     regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &RegexCaptures<'_>,
 ) -> Option<Value> {
     match path.segments.as_slice() {
         [Segment::Field { name, .. }]
@@ -13082,7 +11446,7 @@ fn regex_replace_constant_string(
     no_empty: bool,
     replacement: &str,
     replace_all: bool,
-) -> String {
+) -> Result<String, AqError> {
     let mut matched_any = false;
     let mut last_end = 0usize;
     let mut output = String::with_capacity(
@@ -13091,6 +11455,7 @@ fn regex_replace_constant_string(
             .saturating_add(replacement.len().saturating_mul(2)),
     );
     for matched in regex.find_iter(value) {
+        let matched = matched.map_err(regex_runtime_error)?;
         if no_empty && matched.start() == matched.end() {
             continue;
         }
@@ -13103,10 +11468,10 @@ fn regex_replace_constant_string(
         }
     }
     if !matched_any {
-        return value.to_string();
+        return Ok(value.to_string());
     }
     output.push_str(&value[last_end..]);
-    output
+    Ok(output)
 }
 
 fn literal_regex_replace_fast_path(
@@ -13157,7 +11522,7 @@ fn is_regex_meta_byte(byte: u8) -> bool {
 fn regex_match_value(
     input: &str,
     regex: &Regex,
-    captures: &regex::Captures<'_>,
+    captures: &RegexCaptures<'_>,
 ) -> Result<Value, AqError> {
     let ascii = input.is_ascii();
     let Some(matched) = captures.get(0) else {
@@ -13165,7 +11530,7 @@ fn regex_match_value(
             "internal error: regex match missing full capture".to_string(),
         ));
     };
-    let mut object = IndexMap::with_capacity(4);
+    let mut object = IndexMap::with_capacity_and_hasher(4, Default::default());
     object.insert(
         "offset".to_string(),
         Value::Integer(if ascii {
@@ -13189,14 +11554,14 @@ fn regex_match_value(
         Value::String(matched.as_str().to_string()),
     );
     if captures.len() == 1 {
-        object.insert("captures".to_string(), Value::Array(Vec::new()));
-        return Ok(Value::Object(object));
+        object.insert("captures".to_string(), Value::array(Vec::new()));
+        return Ok(Value::object(object));
     }
 
     let mut capture_values = Vec::with_capacity(captures.len().saturating_sub(1));
     for (capture_name, capture_match) in regex.capture_names().skip(1).zip(captures.iter().skip(1))
     {
-        let mut capture = IndexMap::new();
+        let mut capture = IndexMap::default();
         if let Some(matched) = capture_match {
             capture.insert(
                 "offset".to_string(),
@@ -13224,27 +11589,27 @@ fn regex_match_value(
             );
         } else {
             capture.insert("offset".to_string(), Value::Integer(-1));
-            capture.insert("length".to_string(), Value::Integer(0));
             capture.insert("string".to_string(), Value::Null);
+            capture.insert("length".to_string(), Value::Integer(0));
         }
         let name = capture_name
             .map(|name| Value::String(name.to_string()))
             .unwrap_or(Value::Null);
         capture.insert("name".to_string(), name);
-        capture_values.push(Value::Object(capture));
+        capture_values.push(Value::object(capture));
     }
-    object.insert("captures".to_string(), Value::Array(capture_values));
-    Ok(Value::Object(object))
+    object.insert("captures".to_string(), Value::array(capture_values));
+    Ok(Value::object(object))
 }
 
-fn regex_scan_value(captures: &regex::Captures<'_>) -> Value {
+fn regex_scan_value(captures: &RegexCaptures<'_>) -> Value {
     if captures.len() <= 1 {
         return captures
             .get(0)
             .map(|matched| Value::String(matched.as_str().to_string()))
             .unwrap_or(Value::Null);
     }
-    Value::Array(
+    Value::array(
         (1..captures.len())
             .map(|index| {
                 captures
@@ -13326,26 +11691,7 @@ fn evaluate_array_predicate(
     }
 }
 
-fn any_from_of(
-    input: &Value,
-    source: &Query,
-    predicate: &Query,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<bool, AqError> {
-    evaluate_query_predicate(source, predicate, input, bindings, context, true)
-}
-
-fn all_from_of(
-    input: &Value,
-    source: &Query,
-    predicate: &Query,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<bool, AqError> {
-    evaluate_query_predicate(source, predicate, input, bindings, context, false)
-}
-
+/// `any(gen; cond)` / `all(gen; cond)`: stops `gen` at the first deciding value.
 fn evaluate_query_predicate(
     source: &Query,
     predicate: &Query,
@@ -13354,43 +11700,16 @@ fn evaluate_query_predicate(
     context: &EvaluationContext,
     is_any: bool,
 ) -> Result<bool, AqError> {
-    if query_is_simple_eager_predicate_source(source) {
-        for frame in evaluate_query(source, input, bindings, context)? {
-            let truthy = query_produces_truthy(predicate, &frame.value, &frame.bindings, context)?;
-            if is_any && truthy {
-                return Ok(true);
-            }
-            if !is_any && !truthy {
-                return Ok(false);
-            }
+    let mut decided = false;
+    stream_query(source, input, bindings, context, &mut |value| {
+        if query_produces_truthy(predicate, &value, bindings, context)? == is_any {
+            decided = true;
+            Ok(Flow::Stop)
+        } else {
+            Ok(Flow::Continue)
         }
-        return Ok(!is_any);
-    }
-
-    let mut index = 0usize;
-
-    loop {
-        let frames =
-            evaluate_query_up_to(source, input, bindings, context, index.saturating_add(1))?;
-        let Some(frame) = frames.get(index) else {
-            return Ok(!is_any);
-        };
-        let truthy = query_produces_truthy(predicate, &frame.value, &frame.bindings, context)?;
-        if is_any && truthy {
-            return Ok(true);
-        }
-        if !is_any && !truthy {
-            return Ok(false);
-        }
-        index = index.saturating_add(1);
-    }
-}
-
-fn query_is_simple_eager_predicate_source(query: &Query) -> bool {
-    if !query.functions.is_empty() {
-        return false;
-    }
-    query.outputs.iter().all(simple_eager_predicate_pipeline)
+    })?;
+    Ok(decided == is_any)
 }
 
 fn query_is_simple_constant(query: &Query) -> bool {
@@ -13408,15 +11727,12 @@ fn constant_string_query_value(
     if !query_is_simple_constant(query) {
         return Ok(None);
     }
-    let frames = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
-    let Some(frame) = frames.first() else {
-        return Ok(None);
-    };
-    if frames.len() != 1 {
-        return Ok(None);
-    }
-    match frame.value.untagged() {
-        Value::String(value) => Ok(Some(value.clone())),
+    let values = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
+    match values.as_slice() {
+        [value] => Ok(match value.untagged() {
+            Value::String(value) => Some(value.clone()),
+            _ => None,
+        }),
         _ => Ok(None),
     }
 }
@@ -13433,26 +11749,13 @@ fn constant_path_query_components(
     if let Some(path) = context.constant_path_components(&cache_key) {
         return Ok(path);
     }
-    let frames = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
-    let path = match frames.as_slice() {
-        [frame] => Some(path_components_of("getpath", &frame.value)?),
+    let values = evaluate_query_up_to(query, &Value::Null, bindings, context, 2)?;
+    let path = match values.as_slice() {
+        [value] => Some(path_components_of("getpath", value)?),
         _ => None,
     };
     context.cache_constant_path_components(cache_key, path.clone());
     Ok(path)
-}
-
-fn query_is_plain_empty(query: &Query) -> bool {
-    if !query.functions.is_empty() || !query.imported_values.is_empty() {
-        return false;
-    }
-    !query.outputs.is_empty()
-        && query.outputs.iter().all(|pipeline| {
-            matches!(
-                pipeline.stages.as_slice(),
-                [Expr::Builtin(BuiltinExpr::Empty)]
-            )
-        })
 }
 
 fn simple_constant_pipeline(pipeline: &Pipeline) -> bool {
@@ -13625,116 +11928,6 @@ fn simple_local_only_builtin(builtin: &BuiltinExpr) -> bool {
     }
 }
 
-fn simple_eager_predicate_pipeline(pipeline: &Pipeline) -> bool {
-    pipeline.stages.iter().all(simple_eager_predicate_expr)
-}
-
-fn simple_eager_predicate_expr(expr: &Expr) -> bool {
-    match expr {
-        Expr::Path(_) | Expr::Literal(_) | Expr::Variable(_) => true,
-        Expr::FormatString { parts, .. } => parts.iter().all(|part| match part {
-            FormatStringPart::Literal(_) => true,
-            FormatStringPart::Query(query) => query_is_simple_eager_predicate_source(query),
-        }),
-        Expr::Access { base, segments } => {
-            simple_eager_predicate_expr(base)
-                && segments.iter().all(|segment| match segment {
-                    Segment::Lookup { expr, .. } => simple_eager_predicate_expr(expr),
-                    _ => true,
-                })
-        }
-        Expr::Array(values) => values.iter().all(simple_eager_predicate_expr),
-        Expr::Object(entries) => entries.iter().all(|(key, value)| {
-            let dynamic_key_safe = match key {
-                ObjectKey::Static(_) => true,
-                ObjectKey::Dynamic(expr) => simple_eager_predicate_expr(expr),
-            };
-            dynamic_key_safe && simple_eager_predicate_expr(value)
-        }),
-        Expr::Builtin(builtin) => simple_eager_predicate_builtin(builtin),
-        Expr::Subquery(query) => query_is_simple_eager_predicate_source(query),
-        Expr::Unary { expr, .. } => simple_eager_predicate_expr(expr),
-        Expr::Binary { left, right, .. } => {
-            simple_eager_predicate_expr(left) && simple_eager_predicate_expr(right)
-        }
-        Expr::FunctionCall { .. }
-        | Expr::Bind { .. }
-        | Expr::BindingAlt { .. }
-        | Expr::Reduce { .. }
-        | Expr::ForEach { .. }
-        | Expr::If { .. }
-        | Expr::Try { .. }
-        | Expr::Label { .. }
-        | Expr::Break(_)
-        | Expr::Assign { .. } => false,
-    }
-}
-
-fn simple_eager_predicate_builtin(builtin: &BuiltinExpr) -> bool {
-    matches!(
-        builtin,
-        BuiltinExpr::Builtins
-            | BuiltinExpr::Length
-            | BuiltinExpr::Utf8ByteLength
-            | BuiltinExpr::Type
-            | BuiltinExpr::Keys
-            | BuiltinExpr::KeysUnsorted
-            | BuiltinExpr::ToString
-            | BuiltinExpr::ToNumber
-            | BuiltinExpr::ToBool
-            | BuiltinExpr::ToBoolean
-            | BuiltinExpr::Infinite
-            | BuiltinExpr::Nan
-            | BuiltinExpr::IsNan
-            | BuiltinExpr::Empty
-            | BuiltinExpr::First
-            | BuiltinExpr::Last
-            | BuiltinExpr::Reverse
-            | BuiltinExpr::Sort
-            | BuiltinExpr::Min
-            | BuiltinExpr::Max
-            | BuiltinExpr::Unique
-            | BuiltinExpr::Flatten
-            | BuiltinExpr::Floor
-            | BuiltinExpr::Ceil
-            | BuiltinExpr::Round
-            | BuiltinExpr::Abs
-            | BuiltinExpr::Fabs
-            | BuiltinExpr::Sqrt
-            | BuiltinExpr::Log
-            | BuiltinExpr::Log2
-            | BuiltinExpr::Log10
-            | BuiltinExpr::Exp
-            | BuiltinExpr::Exp2
-            | BuiltinExpr::Sin
-            | BuiltinExpr::Cos
-            | BuiltinExpr::Tan
-            | BuiltinExpr::Asin
-            | BuiltinExpr::Acos
-            | BuiltinExpr::Atan
-            | BuiltinExpr::ToDate
-            | BuiltinExpr::FromDate
-            | BuiltinExpr::ToDateTime
-            | BuiltinExpr::GmTime
-            | BuiltinExpr::MkTime
-            | BuiltinExpr::Env
-    ) || match builtin {
-        BuiltinExpr::StartsWith(expr)
-        | BuiltinExpr::EndsWith(expr)
-        | BuiltinExpr::FlattenDepth(expr)
-        | BuiltinExpr::TrimStr(expr)
-        | BuiltinExpr::LtrimStr(expr)
-        | BuiltinExpr::RtrimStr(expr) => simple_eager_predicate_expr(expr),
-        BuiltinExpr::Split { pattern, flags } | BuiltinExpr::Splits { pattern, flags } => {
-            query_is_simple_eager_predicate_source(pattern)
-                && flags
-                    .as_ref()
-                    .is_none_or(|flags| query_is_simple_eager_predicate_source(flags))
-        }
-        _ => false,
-    }
-}
-
 fn query_produces_truthy(
     predicate: &Query,
     value: &Value,
@@ -13744,14 +11937,9 @@ fn query_produces_truthy(
     if let Some(result) = simple_truthy_query(predicate, value) {
         return result;
     }
-    if query_has_no_binding_stages(predicate) {
-        return Ok(evaluate_query_values(predicate, value, bindings, context)?
-            .into_iter()
-            .any(|value| is_truthy(&value)));
-    }
     Ok(evaluate_query(predicate, value, bindings, context)?
-        .into_iter()
-        .any(|frame| is_truthy(&frame.value)))
+        .iter()
+        .any(is_truthy))
 }
 
 fn simple_truthy_query(query: &Query, input: &Value) -> Option<Result<bool, AqError>> {
@@ -13807,21 +11995,38 @@ where
     None
 }
 
+/// jq's `join($sep)`: iterates arrays or object values; null items join as "",
+/// booleans and numbers as their JSON text, and anything else (or a
+/// non-string separator between items) fails like string addition.
 fn join_of(
     input: &Value,
     separator_expr: &Expr,
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Vec<Value>, AqError> {
-    let values = expect_array_input("join", input)?;
+    let values: Vec<&Value> = match input.untagged() {
+        Value::Array(values) => values.iter().collect(),
+        Value::Object(fields) => fields.values().collect(),
+        other => return Err(iterate_error(other)),
+    };
     let separators = evaluate_expr(separator_expr, input, bindings, context)?;
     let mut out = Vec::new();
     for separator in separators {
-        let Value::String(separator) = separator else {
-            return Err(AqError::Query(format!(
-                "join requires a string argument, got {}",
-                kind_name(&separator)
-            )));
+        let separator = match separator.untagged() {
+            Value::String(separator) => separator.clone(),
+            Value::Null => String::new(),
+            other => match values.as_slice() {
+                [] | [_] => String::new(),
+                [first, ..] => {
+                    let mut joined = String::new();
+                    append_join_fragment(&mut joined, first)?;
+                    return Err(binary_type_error(
+                        &Value::String(joined),
+                        other,
+                        "cannot be added",
+                    ));
+                }
+            },
         };
         let mut joined = String::with_capacity(
             separator
@@ -13858,7 +12063,7 @@ fn join_input_of(
     for item in iterate_input_values(input)? {
         joined.push(join_row_value(index, &item, key_query, bindings, context)?);
     }
-    Ok(Value::Array(joined))
+    Ok(Value::array(joined))
 }
 
 fn join_stream_of(
@@ -13879,14 +12084,10 @@ fn join_stream_of(
         expect_object_input("JOIN", &index_storage)?
     };
     let mut out = Vec::new();
-    for frame in evaluate_query(source_query, input, bindings, context)? {
-        let joined = join_row_value(index, &frame.value, key_query, &frame.bindings, context)?;
+    for row in evaluate_query(source_query, input, bindings, context)? {
+        let joined = join_row_value(index, &row, key_query, bindings, context)?;
         if let Some(join_query) = join_query {
-            out.extend(
-                evaluate_query(join_query, &joined, &frame.bindings, context)?
-                    .into_iter()
-                    .map(|frame| frame.value),
-            );
+            out.extend(evaluate_query(join_query, &joined, bindings, context)?);
         } else {
             out.push(joined);
         }
@@ -13895,18 +12096,17 @@ fn join_stream_of(
 }
 
 fn join_row_value(
-    index: &IndexMap<String, Value>,
+    index: &ObjectMap,
     item: &Value,
     key_query: &Query,
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
     let keys = if query_has_no_binding_stages(key_query) {
-        evaluate_query_values(key_query, item, bindings, context)?
+        evaluate_query(key_query, item, bindings, context)?
     } else {
         evaluate_query(key_query, item, bindings, context)?
             .into_iter()
-            .map(|frame| frame.value)
             .collect()
     };
     let mut joined = Vec::with_capacity(keys.len().saturating_add(1));
@@ -13915,12 +12115,12 @@ fn join_row_value(
         let key = to_string_of(&key_value)?;
         joined.push(index.get(&key).cloned().unwrap_or(Value::Null));
     }
-    Ok(Value::Array(joined))
+    Ok(Value::array(joined))
 }
 
 fn iterate_input_values(input: &Value) -> Result<Vec<Value>, AqError> {
     match input.untagged() {
-        Value::Array(values) => Ok(values.clone()),
+        Value::Array(values) => Ok(values.to_vec()),
         Value::Object(values) => Ok(values.values().cloned().collect()),
         other => Err(iterate_error(other)),
     }
@@ -13945,8 +12145,8 @@ fn append_join_fragment(out: &mut String, value: &Value) -> Result<(), AqError> 
             out.push_str(value.rendered());
             Ok(())
         }
-        Value::Float(value) => {
-            let _ = write!(out, "{value}");
+        Value::Float(_) => {
+            out.push_str(&to_json_of(value)?);
             Ok(())
         }
         other => Err(binary_type_error(
@@ -13984,13 +12184,13 @@ fn rtrim_of(input: &Value) -> Result<&str, AqError> {
 
 fn to_entries_of(input: &Value) -> Result<Value, AqError> {
     match input.untagged() {
-        Value::Object(values) => Ok(Value::Array(
+        Value::Object(values) => Ok(Value::array(
             values
                 .iter()
                 .map(|(key, value)| entry_value(Value::String(key.clone()), value.clone()))
                 .collect(),
         )),
-        Value::Array(values) => Ok(Value::Array(
+        Value::Array(values) => Ok(Value::array(
             values
                 .iter()
                 .enumerate()
@@ -14031,7 +12231,7 @@ fn with_entries_of(
     };
 
     let mut mapped = Vec::new();
-    for entry in &entries {
+    for entry in entries.iter() {
         mapped.extend(evaluate_expr(expr, entry, bindings, context)?);
     }
     from_entry_values(&mapped)
@@ -14044,8 +12244,8 @@ fn sort_by_of(
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
     let mut keyed = keyed_values_of(input, expr, bindings, "sort_by", context)?;
-    keyed.sort_by(|(left_key, _), (right_key, _)| compare_sort_values(left_key, right_key));
-    Ok(Value::Array(
+    sort_by_jq_order(&mut keyed, |(key, _)| key)?;
+    Ok(Value::array(
         keyed.into_iter().map(|(_, value)| value).collect(),
     ))
 }
@@ -14058,7 +12258,7 @@ fn sort_by_desc_of(
 ) -> Result<Value, AqError> {
     let mut keyed = keyed_values_of(input, expr, bindings, "sort_by_desc", context)?;
     keyed.sort_by(|(left_key, _), (right_key, _)| compare_sort_values(right_key, left_key));
-    Ok(Value::Array(
+    Ok(Value::array(
         keyed.into_iter().map(|(_, value)| value).collect(),
     ))
 }
@@ -14070,7 +12270,7 @@ fn group_by_of(
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
     let mut keyed = keyed_values_of(input, expr, bindings, "group_by", context)?;
-    keyed.sort_by(|(left_key, _), (right_key, _)| compare_sort_values(left_key, right_key));
+    sort_by_jq_order(&mut keyed, |(key, _)| key)?;
 
     let mut groups: Vec<Value> = Vec::new();
     let mut current_key: Option<Value> = None;
@@ -14083,7 +12283,7 @@ fn group_by_of(
         }
 
         if !current_group.is_empty() {
-            groups.push(Value::Array(current_group));
+            groups.push(Value::array(current_group));
             current_group = Vec::new();
         }
         current_key = Some(key);
@@ -14091,10 +12291,10 @@ fn group_by_of(
     }
 
     if !current_group.is_empty() {
-        groups.push(Value::Array(current_group));
+        groups.push(Value::array(current_group));
     }
 
-    Ok(Value::Array(groups))
+    Ok(Value::array(groups))
 }
 
 fn unique_by_of(
@@ -14104,7 +12304,7 @@ fn unique_by_of(
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
     let mut keyed = keyed_values_of(input, expr, bindings, "unique_by", context)?;
-    keyed.sort_by(|(left_key, _), (right_key, _)| compare_sort_values(left_key, right_key));
+    sort_by_jq_order(&mut keyed, |(key, _)| key)?;
 
     let mut unique = Vec::new();
     let mut previous_key: Option<Value> = None;
@@ -14118,7 +12318,7 @@ fn unique_by_of(
         previous_key = Some(key);
         unique.push(value);
     }
-    Ok(Value::Array(unique))
+    Ok(Value::array(unique))
 }
 
 fn count_by_of(
@@ -14128,7 +12328,7 @@ fn count_by_of(
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
     let mut keyed = keyed_values_of(input, expr, bindings, "count_by", context)?;
-    keyed.sort_by(|(left_key, _), (right_key, _)| compare_sort_values(left_key, right_key));
+    sort_by_jq_order(&mut keyed, |(key, _)| key)?;
 
     let mut counts = Vec::new();
     let mut current_key: Option<Value> = None;
@@ -14152,17 +12352,17 @@ fn count_by_of(
         counts.push(count_entry_value(previous_key, current_count));
     }
 
-    Ok(Value::Array(counts))
+    Ok(Value::array(counts))
 }
 
 fn columns_of(input: &Value) -> Result<Value, AqError> {
     match input.untagged() {
-        Value::Object(values) => Ok(Value::Array(
+        Value::Object(values) => Ok(Value::array(
             values.keys().cloned().map(Value::String).collect(),
         )),
         Value::Array(rows) => {
             let mut columns = IndexMap::<String, ()>::new();
-            for row in rows {
+            for row in rows.iter() {
                 match row {
                     Value::Object(values) => {
                         for key in values.keys() {
@@ -14178,7 +12378,7 @@ fn columns_of(input: &Value) -> Result<Value, AqError> {
                     }
                 }
             }
-            Ok(Value::Array(
+            Ok(Value::array(
                 columns.into_keys().map(Value::String).collect(),
             ))
         }
@@ -14217,7 +12417,7 @@ fn yaml_tag_of(
     }
 }
 
-fn xml_attributes_of(input: &Value) -> Result<Option<&IndexMap<String, Value>>, AqError> {
+fn xml_attributes_of(input: &Value) -> Result<Option<&Arc<ValueMap>>, AqError> {
     let fields = expect_object_input("xml_attr", input)?;
     match fields.get("attributes") {
         None | Some(Value::Null) => Ok(None),
@@ -14293,11 +12493,11 @@ fn csv_header_row_of(header: &[String], row: &Value) -> Result<Value, AqError> {
             header.len()
         )));
     }
-    let mut out = IndexMap::with_capacity(header.len());
+    let mut out = IndexMap::with_capacity_and_hasher(header.len(), Default::default());
     for (key, value) in header.iter().zip(values.iter()) {
         out.insert(key.clone(), value.clone());
     }
-    Ok(Value::Object(out))
+    Ok(Value::object(out))
 }
 
 fn csv_header_of(
@@ -14316,14 +12516,14 @@ fn csv_header_of(
         None => {
             let rows = expect_array_input("csv_header", input)?;
             let Some((header_row, body)) = rows.split_first() else {
-                return Ok(Value::Array(Vec::new()));
+                return Ok(Value::array(Vec::new()));
             };
             let header = csv_header_names_of(header_row)?;
             let mut out = Vec::with_capacity(body.len());
             for row in body {
                 out.push(csv_header_row_of(&header, row)?);
             }
-            Ok(Value::Array(out))
+            Ok(Value::array(out))
         }
     }
 }
@@ -14350,7 +12550,7 @@ fn merge_of(
     let deep = optional_flag_of(deep_query, input, bindings, context)?;
     Ok(evaluate_query(value_query, input, bindings, context)?
         .into_iter()
-        .map(|frame| input.merged_with(&frame.value, deep))
+        .map(|other| input.merged_with(&other, deep))
         .collect())
 }
 
@@ -14543,13 +12743,22 @@ fn getpath_of(
     let path_values = evaluate_query(query, input, bindings, context)?;
     let mut values = Vec::with_capacity(path_values.len());
     for frame in path_values {
-        let path = path_components_of("getpath", &frame.value)?;
+        let path = path_components_of("getpath", &frame)?;
         values.push(getpath_value(input, &path)?);
     }
     Ok(values)
 }
 
+/// jq refuses paths longer than `MAX_VALUE_DEPTH` components.
+fn check_path_depth(path: &[PathComponent]) -> Result<(), AqError> {
+    if path.len() > MAX_VALUE_DEPTH {
+        return Err(TooDeep::error("Path"));
+    }
+    Ok(())
+}
+
 fn getpath_value(input: &Value, path: &[PathComponent]) -> Result<Value, AqError> {
+    check_path_depth(path)?;
     enum PathLookupValue<'a> {
         Borrowed(&'a Value),
         Owned(Value),
@@ -14633,7 +12842,7 @@ fn getpath_value(input: &Value, path: &[PathComponent]) -> Result<Value, AqError
                 PathLookupValue::Borrowed(current) => match current.untagged() {
                     Value::Array(items) => {
                         let (start, end) = resolve_slice_bounds(*start, *end, items.len());
-                        PathLookupValue::from_owned(Value::Array(items[start..end].to_vec()))
+                        PathLookupValue::from_owned(Value::array(items[start..end].to_vec()))
                     }
                     Value::String(text) => {
                         PathLookupValue::from_owned(Value::String(slice_string(text, *start, *end)))
@@ -14648,7 +12857,7 @@ fn getpath_value(input: &Value, path: &[PathComponent]) -> Result<Value, AqError
                 PathLookupValue::Owned(current) => match current.untagged() {
                     Value::Array(items) => {
                         let (start, end) = resolve_slice_bounds(*start, *end, items.len());
-                        PathLookupValue::from_owned(Value::Array(items[start..end].to_vec()))
+                        PathLookupValue::from_owned(Value::array(items[start..end].to_vec()))
                     }
                     Value::String(text) => {
                         PathLookupValue::from_owned(Value::String(slice_string(text, *start, *end)))
@@ -14677,10 +12886,7 @@ fn setpath_of(
     let path_value = evaluate_single_query_value("setpath", path_query, input, bindings, context)?;
     let path = setpath_path_of(input, &path_value)?;
     let mut out = Vec::new();
-    for value in evaluate_query(value_query, input, bindings, context)?
-        .into_iter()
-        .map(|frame| frame.value)
-    {
+    for value in evaluate_query(value_query, input, bindings, context)?.into_iter() {
         out.push(setpath_value(input, &path, &value)?);
     }
     Ok(out)
@@ -14693,7 +12899,7 @@ fn setpath_path_of(input: &Value, value: &Value) -> Result<Vec<PathComponent>, A
 
     let mut current = Some(input);
     let mut path = Vec::with_capacity(components.len());
-    for component in components {
+    for component in components.iter() {
         match component.untagged() {
             Value::String(name) => {
                 current = match current.map(Value::untagged) {
@@ -14716,6 +12922,16 @@ fn setpath_path_of(input: &Value, value: &Value) -> Result<Vec<PathComponent>, A
                     Some(other) => return Err(index_lookup_error(other, &Value::Integer(*index))),
                 };
                 path.push(PathComponent::Index(resolved));
+            }
+            Value::Object(fields) => {
+                let Some(slice) = parse_slice_path_component("setpath", fields)? else {
+                    return Err(match current.map(Value::untagged) {
+                        Some(other) => index_lookup_kind_error(other, component),
+                        None => index_lookup_kind_error(&Value::Null, component),
+                    });
+                };
+                current = None;
+                path.push(slice);
             }
             Value::Array(_) => {
                 return Err(match current.map(Value::untagged) {
@@ -14753,6 +12969,7 @@ fn setpath_value_in_place(
     path: &[PathComponent],
     replacement: &Value,
 ) -> Result<(), AqError> {
+    check_path_depth(path)?;
     if let Value::Tagged { value, .. } = input {
         return setpath_value_in_place(value.as_mut(), path, replacement);
     }
@@ -14780,6 +12997,7 @@ fn setpath_field_in_place(
 ) -> Result<(), AqError> {
     match input {
         Value::Object(fields) => {
+            let fields = Arc::make_mut(fields);
             if tail.is_empty() {
                 fields.insert(name.to_string(), replacement.clone());
                 return Ok(());
@@ -14788,7 +13006,7 @@ fn setpath_field_in_place(
             setpath_value_in_place(child, tail, replacement)
         }
         Value::Null => {
-            *input = Value::Object(IndexMap::new());
+            *input = Value::object(IndexMap::default());
             setpath_field_in_place(input, name, tail, replacement)
         }
         other => Err(index_lookup_error(other, &Value::String(name.to_string()))),
@@ -14803,6 +13021,7 @@ fn setpath_index_in_place(
 ) -> Result<(), AqError> {
     match input {
         Value::Array(items) => {
+            let items = Arc::make_mut(items);
             let resolved = if index < 0 {
                 resolve_index(index, items.len()).ok_or_else(|| {
                     AqError::Query("Out of bounds negative array index".to_string())
@@ -14843,10 +13062,10 @@ fn setpath_index_in_place(
                 let mut values = Vec::new();
                 values.resize(resolved, Value::Null);
                 values.push(replacement.clone());
-                *input = Value::Array(values);
+                *input = Value::array(values);
                 return Ok(());
             }
-            *input = Value::Array(Vec::new());
+            *input = Value::array(Vec::new());
             setpath_index_in_place(input, index, tail, replacement)
         }
         other => Err(index_lookup_error(other, &Value::Integer(index as i64))),
@@ -14863,7 +13082,7 @@ fn setpath_slice(
     match input {
         Value::Array(items) => {
             let (start, end) = resolve_slice_bounds(start, end, items.len());
-            let child = Value::Array(items[start..end].to_vec());
+            let child = Value::array(items[start..end].to_vec());
             let updated_child = setpath_value(&child, tail, replacement)?;
             let Value::Array(updated_slice) = updated_child.untagged() else {
                 return Err(AqError::Query(
@@ -14876,10 +13095,10 @@ fn setpath_slice(
             updated.extend_from_slice(&items[..start]);
             updated.extend(updated_slice.iter().cloned());
             updated.extend_from_slice(&items[end..]);
-            Ok(Value::Array(updated))
+            Ok(Value::array(updated))
         }
         Value::Null => {
-            let updated_child = setpath_value(&Value::Array(Vec::new()), tail, replacement)?;
+            let updated_child = setpath_value(&Value::array(Vec::new()), tail, replacement)?;
             let Value::Array(updated_slice) = updated_child.untagged() else {
                 return Err(AqError::Query(
                     "A slice of an array can only be assigned another array".to_string(),
@@ -14923,9 +13142,15 @@ fn leaf_paths_of_builtin(input: &Value) -> Result<Vec<Value>, AqError> {
 }
 
 fn tostream_of(input: &Value) -> Result<Vec<Value>, AqError> {
+    Ok(stream_events(input))
+}
+
+/// `value` as jq's `[path, leaf]` stream events, as `tostream` and the
+/// `--stream` flag produce them.
+pub fn stream_events(value: &Value) -> Vec<Value> {
     let mut out = Vec::new();
-    append_tostream_entries(input, &mut Vec::new(), &mut out);
-    Ok(out)
+    append_tostream_entries(value, &mut Vec::new(), &mut out);
+    out
 }
 
 fn append_tostream_entries(input: &Value, path: &mut Vec<Value>, out: &mut Vec<Value>) {
@@ -14940,11 +13165,11 @@ fn append_tostream_entries(input: &Value, path: &mut Vec<Value>, out: &mut Vec<V
             close_path.push(Value::Integer(
                 i64::try_from(values.len().saturating_sub(1)).unwrap_or(i64::MAX),
             ));
-            out.push(Value::Array(vec![Value::Array(close_path)]));
+            out.push(Value::array(vec![Value::array(close_path)]));
         }
         Value::Object(values) if !values.is_empty() => {
             let mut last_key = None;
-            for (key, value) in values {
+            for (key, value) in values.iter() {
                 path.push(Value::String(key.clone()));
                 append_tostream_entries(value, path, out);
                 path.pop();
@@ -14953,11 +13178,11 @@ fn append_tostream_entries(input: &Value, path: &mut Vec<Value>, out: &mut Vec<V
             if let Some(last_key) = last_key {
                 let mut close_path = path.clone();
                 close_path.push(Value::String(last_key));
-                out.push(Value::Array(vec![Value::Array(close_path)]));
+                out.push(Value::array(vec![Value::array(close_path)]));
             }
         }
-        _ => out.push(Value::Array(vec![
-            Value::Array(path.clone()),
+        _ => out.push(Value::array(vec![
+            Value::array(path.clone()),
             input.clone(),
         ])),
     }
@@ -14971,15 +13196,15 @@ fn truncate_stream_of(
 ) -> Result<Vec<Value>, AqError> {
     let count = non_negative_stream_count("truncate_stream", input)?;
     let mut out = Vec::new();
-    for frame in evaluate_query(query, &Value::Null, bindings, context)? {
-        let (path, value) = stream_entry_parts("truncate_stream", &frame.value)?;
+    for entry in evaluate_query(query, &Value::Null, bindings, context)? {
+        let (path, value) = stream_entry_parts("truncate_stream", &entry)?;
         if path.len() <= count {
             continue;
         }
         let truncated_path = path_to_value(&path[count..]);
         out.push(match value {
-            Some(value) => Value::Array(vec![truncated_path, value]),
-            None => Value::Array(vec![truncated_path]),
+            Some(value) => Value::array(vec![truncated_path, value]),
+            None => Value::array(vec![truncated_path]),
         });
     }
     Ok(out)
@@ -14994,11 +13219,11 @@ fn fromstream_of(
     let mut state = Value::Null;
     let mut should_emit = false;
     let mut out = Vec::new();
-    for frame in evaluate_query(query, input, bindings, context)? {
+    for entry in evaluate_query(query, input, bindings, context)? {
         if should_emit {
             state = Value::Null;
         }
-        let (path, value) = stream_entry_parts("fromstream", &frame.value)?;
+        let (path, value) = stream_entry_parts("fromstream", &entry)?;
         match value {
             Some(value) => {
                 should_emit = path.is_empty();
@@ -15062,36 +13287,39 @@ fn collect_paths_builtin_values(
     out: &mut Vec<Value>,
     context: &EvaluationContext,
 ) -> Result<(), AqError> {
-    match input.untagged() {
-        Value::Array(values) => {
-            for (index, value) in values.iter().enumerate() {
-                path.push(Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)));
-                let should_include = match query {
-                    Some(query) => query_is_truthy(query, value, bindings, context)?,
-                    None => true,
-                };
-                if should_include {
-                    out.push(Value::Array(path.clone()));
-                }
-                collect_paths_builtin_values(value, path, query, bindings, out, context)?;
-                path.pop();
-            }
+    let children: Vec<(Value, &Value)> = match input.untagged() {
+        Value::Array(values) => values
+            .iter()
+            .enumerate()
+            .map(|(index, value)| {
+                (
+                    Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)),
+                    value,
+                )
+            })
+            .collect(),
+        Value::Object(values) => values
+            .iter()
+            .map(|(key, value)| (Value::String(key.clone()), value))
+            .collect(),
+        _ => return Ok(()),
+    };
+    for (component, value) in children {
+        path.push(component);
+        // `paths(f)` is `select(f)` over each path, so every truthy output of
+        // `f` emits the path once.
+        let copies = match query {
+            Some(query) => evaluate_query(query, value, bindings, context)?
+                .iter()
+                .filter(|output| is_truthy(output))
+                .count(),
+            None => 1,
+        };
+        for _ in 0..copies {
+            out.push(Value::array(path.clone()));
         }
-        Value::Object(values) => {
-            for (key, value) in values {
-                path.push(Value::String(key.clone()));
-                let should_include = match query {
-                    Some(query) => query_is_truthy(query, value, bindings, context)?,
-                    None => true,
-                };
-                if should_include {
-                    out.push(Value::Array(path.clone()));
-                }
-                collect_paths_builtin_values(value, path, query, bindings, out, context)?;
-                path.pop();
-            }
-        }
-        _ => {}
+        collect_paths_builtin_values(value, path, query, bindings, out, context)?;
+        path.pop();
     }
     Ok(())
 }
@@ -15102,17 +13330,17 @@ fn collect_leaf_paths_builtin_values(input: &Value, path: &mut Vec<Value>, out: 
             for (index, value) in values.iter().enumerate() {
                 path.push(Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)));
                 if !matches!(value.untagged(), Value::Array(_) | Value::Object(_)) {
-                    out.push(Value::Array(path.clone()));
+                    out.push(Value::array(path.clone()));
                 }
                 collect_leaf_paths_builtin_values(value, path, out);
                 path.pop();
             }
         }
         Value::Object(values) => {
-            for (key, value) in values {
+            for (key, value) in values.iter() {
                 path.push(Value::String(key.clone()));
                 if !matches!(value.untagged(), Value::Array(_) | Value::Object(_)) {
-                    out.push(Value::Array(path.clone()));
+                    out.push(Value::array(path.clone()));
                 }
                 collect_leaf_paths_builtin_values(value, path, out);
                 path.pop();
@@ -15159,9 +13387,9 @@ fn rename_field_at_prefix(
                     return Ok(input.clone());
                 };
                 let renamed_child = rename_field_at_prefix(child, tail, old_name, new_name)?;
-                let mut updated = values.clone();
+                let mut updated = IndexMap::clone(values);
                 updated.insert(name.clone(), renamed_child);
-                Ok(Value::Object(updated))
+                Ok(Value::object(updated))
             }
             Value::Null => Ok(Value::Null),
             Value::Array(_) => Err(AqError::Query("cannot index array with string".to_string())),
@@ -15175,9 +13403,9 @@ fn rename_field_at_prefix(
                 let Some(index) = resolve_index(*index, values.len()) else {
                     return Ok(input.clone());
                 };
-                let mut updated = values.clone();
+                let mut updated = values.to_vec();
                 updated[index] = rename_field_at_prefix(&updated[index], tail, old_name, new_name)?;
-                Ok(Value::Array(updated))
+                Ok(Value::array(updated))
             }
             Value::Null => Ok(Value::Null),
             Value::Object(_) => Err(AqError::Query(
@@ -15191,7 +13419,7 @@ fn rename_field_at_prefix(
         PathComponent::Slice { start, end } => match input {
             Value::Array(values) => {
                 let (start, end) = resolve_slice_bounds(*start, *end, values.len());
-                let child = Value::Array(values[start..end].to_vec());
+                let child = Value::array(values[start..end].to_vec());
                 let renamed_child = rename_field_at_prefix(&child, tail, old_name, new_name)?;
                 let Value::Array(renamed_slice) = renamed_child.untagged() else {
                     return Err(AqError::Query(
@@ -15204,7 +13432,7 @@ fn rename_field_at_prefix(
                 updated.extend_from_slice(&values[..start]);
                 updated.extend(renamed_slice.iter().cloned());
                 updated.extend_from_slice(&values[end..]);
-                Ok(Value::Array(updated))
+                Ok(Value::array(updated))
             }
             Value::Null => Ok(Value::Null),
             Value::String(_) => Err(AqError::Query("Cannot update string slices".to_string())),
@@ -15230,9 +13458,9 @@ fn rename_object_field(input: &Value, old_name: &str, new_name: &str) -> Result<
                 return Ok(input.clone());
             }
 
-            let mut renamed = IndexMap::new();
+            let mut renamed = IndexMap::default();
             let mut inserted = false;
-            for (key, value) in values {
+            for (key, value) in values.iter() {
                 if key == old_name {
                     renamed.insert(new_name.to_string(), value.clone());
                     inserted = true;
@@ -15242,7 +13470,7 @@ fn rename_object_field(input: &Value, old_name: &str, new_name: &str) -> Result<
                     renamed.insert(key.clone(), value.clone());
                 }
             }
-            Ok(Value::Object(renamed))
+            Ok(Value::object(renamed))
         }
         Value::Null => Ok(Value::Null),
         Value::Array(_) => Err(AqError::Query("cannot index array with string".to_string())),
@@ -15262,10 +13490,13 @@ fn path_to_value(path: &[PathComponent]) -> Value {
             PathComponent::Slice { start, end } => slice_component_value(*start, *end),
         });
     }
-    Value::Array(values)
+    Value::array(values)
 }
 
 fn delpaths_value(input: &Value, paths: &[Vec<PathComponent>]) -> Result<Value, AqError> {
+    for path in paths {
+        check_path_depth(path)?;
+    }
     if paths.iter().any(|path| path.is_empty()) {
         return Ok(Value::Null);
     }
@@ -15285,10 +13516,7 @@ fn delpaths_value(input: &Value, paths: &[Vec<PathComponent>]) -> Result<Value, 
     }
 }
 
-fn delpaths_object(
-    fields: &IndexMap<String, Value>,
-    paths: &[Vec<PathComponent>],
-) -> Result<Value, AqError> {
+fn delpaths_object(fields: &ObjectMap, paths: &[Vec<PathComponent>]) -> Result<Value, AqError> {
     let mut direct = BTreeSet::new();
     let mut nested: BTreeMap<String, Vec<Vec<PathComponent>>> = BTreeMap::new();
 
@@ -15317,7 +13545,7 @@ fn delpaths_object(
         }
     }
 
-    let mut updated = IndexMap::new();
+    let mut updated = IndexMap::default();
     for (key, value) in fields {
         if direct.contains(key) {
             continue;
@@ -15328,7 +13556,7 @@ fn delpaths_object(
             updated.insert(key.clone(), value.clone());
         }
     }
-    Ok(Value::Object(updated))
+    Ok(Value::object(updated))
 }
 
 fn delpaths_array(values: &[Value], paths: &[Vec<PathComponent>]) -> Result<Value, AqError> {
@@ -15345,7 +13573,7 @@ fn delpaths_array(values: &[Value], paths: &[Vec<PathComponent>]) -> Result<Valu
                 direct[resolved] = true;
             }
         }
-        return Ok(Value::Array(
+        return Ok(Value::array(
             values
                 .iter()
                 .enumerate()
@@ -15401,7 +13629,7 @@ fn delpaths_array(values: &[Value], paths: &[Vec<PathComponent>]) -> Result<Valu
         if let Some(((start, end), child_paths)) =
             sliced_nested.iter().find(|((start, _), _)| *start == index)
         {
-            let slice = Value::Array(values[*start..*end].to_vec());
+            let slice = Value::array(values[*start..*end].to_vec());
             let updated_slice = delpaths_value(&slice, child_paths)?;
             let Value::Array(child_values) = updated_slice.untagged() else {
                 return Err(AqError::Query(
@@ -15424,7 +13652,7 @@ fn delpaths_array(values: &[Value], paths: &[Vec<PathComponent>]) -> Result<Valu
         }
         index += 1;
     }
-    Ok(Value::Array(updated))
+    Ok(Value::array(updated))
 }
 
 fn indices_of(
@@ -15444,21 +13672,52 @@ fn indices_of(
     Ok(out)
 }
 
+fn str_indices_of(
+    input: &Value,
+    expr: &Expr,
+    bindings: &Bindings,
+    context: &EvaluationContext,
+) -> Result<Vec<Value>, AqError> {
+    let Value::String(haystack) = input.untagged() else {
+        let (value_type, rendered) = typed_rendered_value(input);
+        return Err(AqError::Query(format!(
+            "{value_type} ({rendered}) cannot be searched, as it is not a string"
+        )));
+    };
+    evaluate_expr(expr, input, bindings, context)?
+        .iter()
+        .map(|needle| match needle.untagged() {
+            Value::String(needle) => Ok(Value::array(
+                string_indices(haystack, needle)
+                    .into_iter()
+                    .map(Value::Integer)
+                    .collect(),
+            )),
+            other => {
+                let (value_type, rendered) = typed_rendered_value(other);
+                Err(AqError::Query(format!(
+                    "{value_type} ({rendered}) is not a string"
+                )))
+            }
+        })
+        .collect()
+}
+
 fn indices_value(input: &Value, needle: &Value) -> Result<Value, AqError> {
     match (input.untagged(), needle.untagged()) {
-        (Value::String(value), Value::String(needle)) => Ok(Value::Array(
+        (Value::String(value), Value::String(needle)) => Ok(Value::array(
             string_indices(value, needle)
                 .into_iter()
                 .map(Value::Integer)
                 .collect(),
         )),
-        (Value::Array(values), Value::Array(needle)) => Ok(Value::Array(
+        (Value::Array(values), Value::Array(needle)) => Ok(Value::array(
             array_indices(values, needle)
                 .into_iter()
                 .map(|index| Value::Integer(i64::try_from(index).unwrap_or(i64::MAX)))
                 .collect(),
         )),
-        (Value::Array(values), needle) => Ok(Value::Array(
+        (Value::Array(values), needle) => Ok(Value::array(
             values
                 .iter()
                 .enumerate()
@@ -15549,11 +13808,11 @@ fn index_input_of(
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
-    let mut index = IndexMap::new();
+    let mut index = IndexMap::default();
     for item in iterate_input_values(input)? {
         append_index_entries(&mut index, &item, key_query, bindings, context)?;
     }
-    Ok(Value::Object(index))
+    Ok(Value::object(index))
 }
 
 fn index_stream_of(
@@ -15563,17 +13822,11 @@ fn index_stream_of(
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<Value, AqError> {
-    let mut index = IndexMap::new();
-    for frame in evaluate_query(source_query, input, bindings, context)? {
-        append_index_entries(
-            &mut index,
-            &frame.value,
-            key_query,
-            &frame.bindings,
-            context,
-        )?;
+    let mut index = IndexMap::default();
+    for entry in evaluate_query(source_query, input, bindings, context)? {
+        append_index_entries(&mut index, &entry, key_query, bindings, context)?;
     }
-    Ok(Value::Object(index))
+    Ok(Value::object(index))
 }
 
 fn rindex_of(
@@ -15604,14 +13857,14 @@ fn search_index(
 }
 
 fn append_index_entries(
-    index: &mut IndexMap<String, Value>,
+    index: &mut ObjectMap,
     item: &Value,
     key_query: &Query,
     bindings: &Bindings,
     context: &EvaluationContext,
 ) -> Result<(), AqError> {
-    for frame in evaluate_query(key_query, item, bindings, context)? {
-        index.insert(to_string_of(&frame.value)?, item.clone());
+    for entry in evaluate_query(key_query, item, bindings, context)? {
+        index.insert(to_string_of(&entry)?, item.clone());
     }
     Ok(())
 }
@@ -15653,7 +13906,7 @@ fn flatten_with_depth_of(
         for value in values {
             flatten_value_to_depth(value, depth, &mut flattened);
         }
-        out.push(Value::Array(flattened));
+        out.push(Value::array(flattened));
     }
     Ok(out)
 }
@@ -15731,7 +13984,7 @@ fn keyed_values_of(
     }
     let mut keyed = Vec::with_capacity(values.len());
     for value in values {
-        let key = Value::Array(evaluate_expr(expr, value, bindings, context)?);
+        let key = Value::array(evaluate_expr(expr, value, bindings, context)?);
         keyed.push((key, value.clone()));
     }
     Ok(keyed)
@@ -15746,14 +13999,14 @@ fn try_simple_keyed_values_of(
         Expr::Literal(value) => Some(Ok(values
             .iter()
             .cloned()
-            .map(|entry| (Value::Array(vec![value.clone()]), entry))
+            .map(|entry| (Value::array(vec![value.clone()]), entry))
             .collect())),
         Expr::Variable(name) => {
             let value = bindings.get_value(name)?.clone();
             Some(Ok(values
                 .iter()
                 .cloned()
-                .map(|entry| (Value::Array(vec![value.clone()]), entry))
+                .map(|entry| (Value::array(vec![value.clone()]), entry))
                 .collect()))
         }
         Expr::Path(path) => {
@@ -15763,7 +14016,7 @@ fn try_simple_keyed_values_of(
                     Ok(key) => key,
                     Err(error) => return Some(Err(error)),
                 };
-                keyed.push((Value::Array(key), value.clone()));
+                keyed.push((Value::array(key), value.clone()));
             }
             Some(Ok(keyed))
         }
@@ -15772,24 +14025,24 @@ fn try_simple_keyed_values_of(
 }
 
 fn entry_value(key: Value, value: Value) -> Value {
-    let mut entry = IndexMap::with_capacity(2);
+    let mut entry = IndexMap::with_capacity_and_hasher(2, Default::default());
     entry.insert("key".to_string(), key);
     entry.insert("value".to_string(), value);
-    Value::Object(entry)
+    Value::object(entry)
 }
 
 fn count_entry_value(key: Value, count: usize) -> Value {
-    let mut entry = IndexMap::with_capacity(2);
+    let mut entry = IndexMap::with_capacity_and_hasher(2, Default::default());
     entry.insert("key".to_string(), key);
     entry.insert(
         "count".to_string(),
         Value::Integer(i64::try_from(count).unwrap_or(i64::MAX)),
     );
-    Value::Object(entry)
+    Value::object(entry)
 }
 
 fn histogram_bucket_value(start: f64, end: f64, count: usize) -> Value {
-    let mut entry = IndexMap::new();
+    let mut entry = IndexMap::default();
     entry.insert("start".to_string(), normalize_number_value(start));
     entry.insert("end".to_string(), normalize_number_value(end));
     entry.insert(
@@ -15799,16 +14052,16 @@ fn histogram_bucket_value(start: f64, end: f64, count: usize) -> Value {
             Err(_) => Value::Integer(i64::MAX),
         },
     );
-    Value::Object(entry)
+    Value::object(entry)
 }
 
 fn from_entry_values(entries: &[Value]) -> Result<Value, AqError> {
-    let mut object = IndexMap::new();
+    let mut object = IndexMap::default();
     for entry in entries {
         let (key, value) = parse_entry_value(entry)?;
         object.insert(key, value);
     }
-    Ok(Value::Object(object))
+    Ok(Value::object(object))
 }
 
 fn parse_entry_value(entry: &Value) -> Result<(String, Value), AqError> {
@@ -15951,7 +14204,7 @@ fn evaluate_format_string(
                 }
             }
             FormatStringPart::Query(query) => {
-                let formatted = evaluate_query_values(query, input, bindings, context)?
+                let formatted = evaluate_query(query, input, bindings, context)?
                     .into_iter()
                     .map(|value| format_of(&value, operator))
                     .collect::<Result<Vec<_>, _>>()?;
@@ -16206,64 +14459,55 @@ fn base64_encode_of(input: &Value) -> Result<String, AqError> {
     Ok(out)
 }
 
+/// jq's lenient `@base64d`: decoding stops at the first `=`, a dangling
+/// single sextet is an error, and invalid UTF-8 is replaced.
 fn base64_decode_of(input: &Value) -> Result<String, AqError> {
     let encoded = text_for_format_cow(input)?;
-    if encoded.bytes().all(|byte| byte == b'=') {
-        return Ok(String::new());
-    }
-    let bytes = if looks_like_unpadded_base64(&encoded) {
-        BASE64_STANDARD_NO_PAD
-            .decode(encoded.as_bytes())
-            .map_err(|error| AqError::Query(base64_decode_error_message(&encoded, error)))?
-    } else {
-        match BASE64_STANDARD.decode(encoded.as_bytes()) {
-            Ok(bytes) => bytes,
-            Err(standard_error) => {
-                BASE64_STANDARD_NO_PAD
-                    .decode(encoded.as_bytes())
-                    .map_err(|_| {
-                        AqError::Query(base64_decode_error_message(&encoded, standard_error))
-                    })?
-            }
-        }
+    let decode_error = |message: &str| {
+        let (value_type, rendered) = typed_rendered_value(&Value::String(encoded.to_string()));
+        AqError::Query(format!("{value_type} ({rendered}) {message}"))
     };
-    match String::from_utf8(bytes) {
-        Ok(value) => Ok(value),
-        Err(error) => Ok(String::from_utf8_lossy(&error.into_bytes()).into_owned()),
+    let mut bytes = Vec::with_capacity(encoded.len() / 4 * 3 + 2);
+    let mut code = 0u32;
+    let mut pending = 0u8;
+    for byte in encoded.bytes().take_while(|byte| *byte != b'=') {
+        let sextet = match byte {
+            b'A'..=b'Z' => byte - b'A',
+            b'a'..=b'z' => byte - b'a' + 26,
+            b'0'..=b'9' => byte - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err(decode_error("is not valid base64 data")),
+        };
+        code = (code << 6) | u32::from(sextet);
+        pending += 1;
+        if pending == 4 {
+            bytes.extend_from_slice(&code.to_be_bytes()[1..]);
+            code = 0;
+            pending = 0;
+        }
     }
-}
-
-fn looks_like_unpadded_base64(encoded: &str) -> bool {
-    !encoded.contains('=')
-        && !encoded.is_empty()
-        && !encoded.len().is_multiple_of(4)
-        && encoded
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_'))
+    match pending {
+        3 => bytes.extend_from_slice(&(code << 6).to_be_bytes()[1..3]),
+        2 => bytes.push((code >> 4) as u8),
+        1 => return Err(decode_error("trailing base64 byte found")),
+        _ => {}
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(value) => value,
+        Err(error) => String::from_utf8_lossy(&error.into_bytes()).into_owned(),
+    })
 }
 
 fn base64_encoded_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
 }
 
-fn base64_decode_error_message(encoded: &str, error: base64::DecodeError) -> String {
-    match error {
-        Base64DecodeError::InvalidLength(_)
-            if encoded.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'-' | b'_')
-            }) && encoded.len() % 4 == 1 =>
-        {
-            format!("string ({encoded:?}) trailing base64 byte found")
-        }
-        _ => format!("string ({encoded:?}) is not valid base64 data"),
-    }
-}
-
 fn shell_escape_of(input: &Value) -> Result<String, AqError> {
     match input.untagged() {
         Value::Array(values) => {
             let mut out = Vec::with_capacity(values.len());
-            for value in values {
+            for value in values.iter() {
                 out.push(shell_escape_scalar(value)?);
             }
             Ok(out.join(" "))
@@ -16339,9 +14583,9 @@ fn explode_of(input: &Value) -> Result<Value, AqError> {
         for byte in value.bytes() {
             out.push(Value::Integer(i64::from(byte)));
         }
-        return Ok(Value::Array(out));
+        return Ok(Value::array(out));
     }
-    Ok(Value::Array(
+    Ok(Value::array(
         value
             .chars()
             .map(|ch| Value::Integer(i64::from(u32::from(ch))))
@@ -16358,7 +14602,7 @@ fn implode_of(input: &Value) -> Result<String, AqError> {
         return out;
     }
     let mut out = String::with_capacity(values.len());
-    for value in values {
+    for value in values.iter() {
         out.push(imploded_char_of(value)?);
     }
     Ok(out)
@@ -16421,13 +14665,13 @@ fn map_of(
     match input {
         Value::Array(values) => {
             if let Some(mapped) = try_simple_map_of(values, expr, bindings, context) {
-                return mapped.map(Value::Array);
+                return mapped.map(Value::array);
             }
             let mut mapped = Vec::new();
-            for value in values {
+            for value in values.iter() {
                 mapped.extend(evaluate_expr(expr, value, bindings, context)?);
             }
-            Ok(Value::Array(mapped))
+            Ok(Value::array(mapped))
         }
         other => Err(AqError::Query(format!(
             "map is not defined for {}",
@@ -16551,108 +14795,10 @@ fn map_abs_values(values: &[Value]) -> Result<Vec<Value>, AqError> {
 }
 
 fn map_has_literal(values: &[Value], key: &Value) -> Result<Vec<Value>, AqError> {
-    let mut mapped = Vec::with_capacity(values.len());
-    match key.untagged() {
-        Value::String(key) => {
-            for value in values {
-                mapped.push(Value::Bool(match value.untagged() {
-                    Value::Object(fields) => fields.contains_key(key),
-                    Value::Array(_) => {
-                        return Err(AqError::Query(format!(
-                            "has expects integer indices for arrays, got {}",
-                            "string"
-                        )))
-                    }
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "has is not defined for {}",
-                            kind_name(other)
-                        )))
-                    }
-                }));
-            }
-        }
-        Value::Integer(index) => {
-            for value in values {
-                mapped.push(Value::Bool(match value.untagged() {
-                    Value::Array(items) => resolve_index(*index as isize, items.len()).is_some(),
-                    Value::Object(_) => {
-                        return Err(AqError::Query("has is not defined for object".to_string()))
-                    }
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "has is not defined for {}",
-                            kind_name(other)
-                        )))
-                    }
-                }));
-            }
-        }
-        Value::Decimal(index) => {
-            let resolved = decimal_index_value(index);
-            for value in values {
-                mapped.push(Value::Bool(match value.untagged() {
-                    Value::Array(items) => resolved
-                        .and_then(|index| isize::try_from(index).ok())
-                        .and_then(|index| resolve_index(index, items.len()))
-                        .is_some(),
-                    Value::Object(_) => {
-                        return Err(AqError::Query("has is not defined for object".to_string()))
-                    }
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "has is not defined for {}",
-                            kind_name(other)
-                        )))
-                    }
-                }));
-            }
-        }
-        Value::Float(index)
-            if index.is_finite()
-                && index.fract() == 0.0
-                && *index >= isize::MIN as f64
-                && *index <= isize::MAX as f64 =>
-        {
-            let index = *index as isize;
-            for value in values {
-                mapped.push(Value::Bool(match value.untagged() {
-                    Value::Array(items) => resolve_index(index, items.len()).is_some(),
-                    Value::Object(_) => {
-                        return Err(AqError::Query("has is not defined for object".to_string()))
-                    }
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "has is not defined for {}",
-                            kind_name(other)
-                        )))
-                    }
-                }));
-            }
-        }
-        Value::Float(_) => {
-            for value in values {
-                mapped.push(Value::Bool(match value.untagged() {
-                    Value::Array(_) => false,
-                    Value::Object(_) => {
-                        return Err(AqError::Query("has is not defined for object".to_string()))
-                    }
-                    other => {
-                        return Err(AqError::Query(format!(
-                            "has is not defined for {}",
-                            kind_name(other)
-                        )))
-                    }
-                }));
-            }
-        }
-        _other => {
-            for value in values {
-                mapped.push(Value::Bool(value_has(value, key)?));
-            }
-        }
-    }
-    Ok(mapped)
+    values
+        .iter()
+        .map(|value| value_has(value, key).map(Value::Bool))
+        .collect()
 }
 
 fn map_contains_literal(values: &[Value], expected: &Value) -> Result<Vec<Value>, AqError> {
@@ -16714,7 +14860,7 @@ fn map_values_of(
     match input.untagged() {
         Value::Array(values) => {
             let mut mapped = Vec::new();
-            for value in values {
+            for value in values.iter() {
                 if let Some(first) = evaluate_expr(expr, value, bindings, context)?
                     .into_iter()
                     .next()
@@ -16722,11 +14868,11 @@ fn map_values_of(
                     mapped.push(first);
                 }
             }
-            Ok(Value::Array(mapped))
+            Ok(Value::array(mapped))
         }
         Value::Object(values) => {
-            let mut mapped = IndexMap::new();
-            for (key, value) in values {
+            let mut mapped = IndexMap::default();
+            for (key, value) in values.iter() {
                 if let Some(first) = evaluate_expr(expr, value, bindings, context)?
                     .into_iter()
                     .next()
@@ -16734,7 +14880,7 @@ fn map_values_of(
                     mapped.insert(key.clone(), first);
                 }
             }
-            Ok(Value::Object(mapped))
+            Ok(Value::object(mapped))
         }
         other => Err(AqError::Query(format!(
             "map_values is not defined for {}",
@@ -16746,7 +14892,7 @@ fn map_values_of(
 fn flatten_value(value: &Value, out: &mut Vec<Value>) {
     match value.untagged() {
         Value::Array(values) => {
-            for value in values {
+            for value in values.iter() {
                 flatten_value(value, out);
             }
         }
@@ -16762,7 +14908,7 @@ fn flatten_value_to_depth(value: &Value, depth: usize, out: &mut Vec<Value>) {
 
     match value.untagged() {
         Value::Array(values) => {
-            for value in values {
+            for value in values.iter() {
                 flatten_value_to_depth(value, depth.saturating_sub(1), out);
             }
         }
@@ -16771,6 +14917,9 @@ fn flatten_value_to_depth(value: &Value, depth: usize, out: &mut Vec<Value>) {
 }
 
 fn normalize_number_value(value: f64) -> Value {
+    if is_negative_zero(value) {
+        return Value::Float(value);
+    }
     if value.is_finite()
         && value.fract() == 0.0
         && value >= i64::MIN as f64
@@ -16855,10 +15004,7 @@ fn expect_array_input<'a>(name: &str, value: &'a Value) -> Result<&'a [Value], A
     }
 }
 
-fn expect_object_input<'a>(
-    name: &str,
-    value: &'a Value,
-) -> Result<&'a IndexMap<String, Value>, AqError> {
+fn expect_object_input<'a>(name: &str, value: &'a Value) -> Result<&'a ObjectMap, AqError> {
     match value.untagged() {
         Value::Object(values) => Ok(values),
         other => Err(AqError::Query(format!(
@@ -16984,6 +15130,9 @@ fn parse_number_literal(raw: &str) -> Result<Value, AqError> {
     }
     if !raw.contains('.') && !raw.contains('e') && !raw.contains('E') {
         if let Some(normalized) = normalize_integer_number_literal(raw) {
+            if normalized.starts_with('-') && normalized[1..].bytes().all(|byte| byte == b'0') {
+                return Ok(Value::Float(-0.0));
+            }
             if let Ok(value) = normalized.parse::<i64>() {
                 return Ok(Value::Integer(value));
             }
@@ -17043,7 +15192,7 @@ fn normalize_integer_number_literal(raw: &str) -> Option<&str> {
 }
 
 fn type_name(value: &Value) -> &'static str {
-    match value.untagged() {
+    match value {
         Value::Null => "null",
         Value::Bool(_) => "boolean",
         Value::Integer(_) | Value::Decimal(_) | Value::Float(_) => "number",
@@ -17053,7 +15202,7 @@ fn type_name(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+        Value::Tagged { value, .. } => type_name(value),
     }
 }
 
@@ -17225,27 +15374,40 @@ fn value_add(left: &Value, right: &Value) -> Result<Value, AqError> {
         {
             Ok(lossy_numeric_result(*left as f64 + *right as f64))
         }
-        (Value::Integer(left), Value::Integer(right)) => left
+        (Value::Integer(left), Value::Integer(right)) => Ok(left
             .checked_add(*right)
             .map(Value::Integer)
-            .ok_or_else(|| AqError::Query("integer addition overflow".to_string())),
+            .unwrap_or_else(|| lossy_numeric_result(*left as f64 + *right as f64))),
         (Value::Float(left), Value::Float(right)) => Ok(Value::Float(left + right)),
         (Value::Integer(left), Value::Float(right)) => Ok(Value::Float(*left as f64 + right)),
         (Value::Float(left), Value::Integer(right)) => Ok(Value::Float(left + *right as f64)),
-        (Value::String(left), Value::String(right)) => Ok(Value::String(format!("{left}{right}"))),
-        (Value::Array(left), Value::Array(right)) => {
-            let mut combined = left.clone();
-            combined.extend(right.iter().cloned());
-            Ok(Value::Array(combined))
-        }
-        (Value::Object(left), Value::Object(right)) => {
-            let mut combined = left.clone();
-            for (key, value) in right {
-                combined.insert(key.clone(), value.clone());
-            }
-            Ok(Value::Object(combined))
-        }
+        (Value::String(_), Value::String(_))
+        | (Value::Array(_), Value::Array(_))
+        | (Value::Object(_), Value::Object(_)) => value_add_owned(left.clone(), right),
         _ => Err(binary_type_error(left, right, "cannot be added")),
+    }
+}
+
+/// `value_add` with an owned left operand: strings, arrays and objects are
+/// extended in place unless their storage is shared.
+fn value_add_owned(left: Value, right: &Value) -> Result<Value, AqError> {
+    match (left, right.untagged()) {
+        (Value::String(mut left), Value::String(right)) => {
+            left.push_str(right);
+            Ok(Value::String(left))
+        }
+        (Value::Array(mut left), Value::Array(right)) => {
+            Arc::make_mut(&mut left).extend(right.iter().cloned());
+            Ok(Value::Array(left))
+        }
+        (Value::Object(mut left), Value::Object(right)) => {
+            let fields = Arc::make_mut(&mut left);
+            for (key, value) in right.iter() {
+                fields.insert(key.clone(), value.clone());
+            }
+            Ok(Value::Object(left))
+        }
+        (left, _) => value_add(&left, right),
     }
 }
 
@@ -17292,14 +15454,14 @@ fn value_sub(left: &Value, right: &Value) -> Result<Value, AqError> {
         {
             Ok(lossy_numeric_result(*left as f64 - *right as f64))
         }
-        (Value::Integer(left), Value::Integer(right)) => left
+        (Value::Integer(left), Value::Integer(right)) => Ok(left
             .checked_sub(*right)
             .map(Value::Integer)
-            .ok_or_else(|| AqError::Query("integer subtraction overflow".to_string())),
+            .unwrap_or_else(|| lossy_numeric_result(*left as f64 - *right as f64))),
         (Value::Float(left), Value::Float(right)) => Ok(Value::Float(left - right)),
         (Value::Integer(left), Value::Float(right)) => Ok(Value::Float(*left as f64 - right)),
         (Value::Float(left), Value::Integer(right)) => Ok(Value::Float(left - *right as f64)),
-        (Value::Array(left), Value::Array(right)) => Ok(Value::Array(
+        (Value::Array(left), Value::Array(right)) => Ok(Value::array(
             left.iter()
                 .filter(|value| !right.contains(value))
                 .cloned()
@@ -17343,10 +15505,11 @@ fn value_mul(left: &Value, right: &Value) -> Result<Value, AqError> {
         {
             Ok(lossy_numeric_result(*left as f64 * *right as f64))
         }
-        (Value::Integer(left), Value::Integer(right)) => left
-            .checked_mul(*right)
-            .map(Value::Integer)
-            .ok_or_else(|| AqError::Query("integer multiplication overflow".to_string())),
+        (Value::Integer(left), Value::Integer(right)) => Ok(match left.checked_mul(*right) {
+            Some(0) => signed_integer_zero(*left, *right),
+            Some(product) => Value::Integer(product),
+            None => lossy_numeric_result(*left as f64 * *right as f64),
+        }),
         (Value::Float(left), Value::Float(right)) => Ok(Value::Float(left * right)),
         (Value::Integer(left), Value::Float(right)) => Ok(Value::Float(*left as f64 * right)),
         (Value::Float(left), Value::Integer(right)) => Ok(Value::Float(left * *right as f64)),
@@ -17356,13 +15519,35 @@ fn value_mul(left: &Value, right: &Value) -> Result<Value, AqError> {
         (Value::Integer(count), Value::String(value)) => repeat_string(value, *count as f64),
         (Value::Decimal(count), Value::String(value)) => repeat_string(value, count.to_f64_lossy()),
         (Value::Float(count), Value::String(value)) => repeat_string(value, *count),
-        (Value::Object(_), Value::Object(_)) => Ok(left.merged_with(right, true)),
+        (Value::Object(_), Value::Object(_)) => {
+            deep_merge_at(left, right, 0).map_err(|TooDeep| TooDeep::error("Object merge"))
+        }
         _ => Err(AqError::Query(format!(
             "cannot multiply {} and {}",
             kind_name(left_value),
             kind_name(right_value)
         ))),
     }
+}
+
+/// `object * object`: a recursive merge, failing as jq does past
+/// `MAX_VALUE_DEPTH`.
+fn deep_merge_at(left: &Value, right: &Value, depth: usize) -> Result<Value, TooDeep> {
+    let (Value::Object(left_fields), Value::Object(right_fields)) = (left.untagged(), right) else {
+        return Ok(right.clone());
+    };
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
+    }
+    let mut merged = ObjectMap::clone(left_fields);
+    for (key, right_value) in right_fields.iter() {
+        let value = match merged.get(key) {
+            Some(left_value) => deep_merge_at(left_value, right_value, depth + 1)?,
+            None => right_value.clone(),
+        };
+        merged.insert(key.clone(), value);
+    }
+    Ok(left.retagged_like(Value::object(merged)))
 }
 
 fn repeat_string(value: &str, count: f64) -> Result<Value, AqError> {
@@ -17385,106 +15570,6 @@ fn repeat_string(value: &str, count: f64) -> Result<Value, AqError> {
         return Err(AqError::Query("Repeat string result too long".to_string()));
     }
     Ok(Value::String(value.repeat(repeats)))
-}
-
-fn repeated_string_slice_array_value(
-    value: &str,
-    count: f64,
-    slices: &[(Option<isize>, Option<isize>)],
-) -> Result<Value, AqError> {
-    let repeats = repeat_count_as_usize(count)?;
-    let total_bytes = value
-        .len()
-        .checked_mul(repeats)
-        .ok_or_else(|| AqError::Query("Repeat string result too long".to_string()))?;
-    if total_bytes > MAX_REPEATED_STRING_BYTES {
-        return Err(AqError::Query("Repeat string result too long".to_string()));
-    }
-
-    let values = if value.is_ascii() {
-        let total_len = value
-            .len()
-            .checked_mul(repeats)
-            .ok_or_else(|| AqError::Query("Repeat string result too long".to_string()))?;
-        slices
-            .iter()
-            .map(|(start, end)| {
-                Value::String(repeated_ascii_string_slice(value, total_len, *start, *end))
-            })
-            .collect::<Vec<_>>()
-    } else {
-        let chars: Vec<char> = value.chars().collect();
-        let total_len = chars
-            .len()
-            .checked_mul(repeats)
-            .ok_or_else(|| AqError::Query("Repeat string result too long".to_string()))?;
-        slices
-            .iter()
-            .map(|(start, end)| {
-                Value::String(repeated_unicode_string_slice(
-                    &chars, total_len, *start, *end,
-                ))
-            })
-            .collect::<Vec<_>>()
-    };
-    Ok(Value::Array(values))
-}
-
-fn repeat_count_as_usize(count: f64) -> Result<usize, AqError> {
-    let repeats = count.trunc();
-    if repeats > usize::MAX as f64 {
-        return Err(AqError::Query(
-            "string repetition count is out of range".to_string(),
-        ));
-    }
-    Ok(repeats as usize)
-}
-
-fn repeated_ascii_string_slice(
-    value: &str,
-    total_len: usize,
-    start: Option<isize>,
-    end: Option<isize>,
-) -> String {
-    let bytes = value.as_bytes();
-    let base_len = bytes.len();
-    let (start, end) = resolve_slice_bounds(start, end, total_len);
-    let slice_len = end.saturating_sub(start);
-    if slice_len == 0 || base_len == 0 {
-        return String::new();
-    }
-
-    let mut out = String::with_capacity(slice_len);
-    let mut index = start;
-    while index < end {
-        let offset = index % base_len;
-        let available = base_len - offset;
-        let remaining = end - index;
-        let chunk_len = available.min(remaining);
-        out.push_str(&value[offset..offset + chunk_len]);
-        index += chunk_len;
-    }
-    out
-}
-
-fn repeated_unicode_string_slice(
-    chars: &[char],
-    total_len: usize,
-    start: Option<isize>,
-    end: Option<isize>,
-) -> String {
-    let base_len = chars.len();
-    let (start, end) = resolve_slice_bounds(start, end, total_len);
-    let slice_len = end.saturating_sub(start);
-    if slice_len == 0 || base_len == 0 {
-        return String::new();
-    }
-
-    let mut out = String::new();
-    for index in start..end {
-        out.push(chars[index % base_len]);
-    }
-    out
 }
 
 fn value_div(left: &Value, right: &Value) -> Result<Value, AqError> {
@@ -17517,10 +15602,10 @@ fn value_div(left: &Value, right: &Value) -> Result<Value, AqError> {
                     false,
                 ));
             }
-            if left % right == 0 {
-                Ok(Value::Integer(left / right))
-            } else {
-                Ok(Value::Float(*left as f64 / *right as f64))
+            match (left.checked_rem(*right), left.checked_div(*right)) {
+                (Some(0), Some(0)) => Ok(signed_integer_zero(*left, *right)),
+                (Some(0), Some(quotient)) => Ok(Value::Integer(quotient)),
+                _ => Ok(Value::Float(*left as f64 / *right as f64)),
             }
         }
         (Value::Float(left), Value::Float(right)) => divide_floats(*left, *right),
@@ -17528,13 +15613,13 @@ fn value_div(left: &Value, right: &Value) -> Result<Value, AqError> {
         (Value::Float(left), Value::Integer(right)) => divide_floats(*left, *right as f64),
         (Value::String(left), Value::String(right)) => {
             if right.is_empty() {
-                return Ok(Value::Array(
+                return Ok(Value::array(
                     left.chars()
                         .map(|value| Value::String(value.to_string()))
                         .collect(),
                 ));
             }
-            Ok(Value::Array(
+            Ok(Value::array(
                 left.split(right)
                     .map(|part| Value::String(part.to_string()))
                     .collect(),
@@ -17591,160 +15676,47 @@ fn numeric_is_one(value: &Value) -> bool {
     }
 }
 
+/// jq's `%`: both operands are truncated to integers (saturating, like jq's
+/// `dtoi`) after converting to doubles; nan operands yield nan.
 fn value_mod(left: &Value, right: &Value) -> Result<Value, AqError> {
     let left = left.untagged();
     let right = right.untagged();
-    match (left, right) {
-        (Value::Decimal(left), Value::Decimal(right)) => {
-            let right_value = right.to_f64_lossy();
-            if right_value == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Decimal(left.clone()),
-                    &Value::Decimal(right.clone()),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(left.to_f64_lossy(), right_value))
-        }
-        (Value::Integer(left), Value::Decimal(right)) => {
-            let right_value = right.to_f64_lossy();
-            if right_value == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Integer(*left),
-                    &Value::Decimal(right.clone()),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(*left as f64, right_value))
-        }
-        (Value::Decimal(left), Value::Integer(right)) => {
-            if *right == 0 {
-                return Err(zero_division_error(
-                    &Value::Decimal(left.clone()),
-                    &Value::Integer(*right),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(left.to_f64_lossy(), *right as f64))
-        }
-        (Value::Float(left), Value::Decimal(right)) => {
-            let right_value = right.to_f64_lossy();
-            if right_value == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Float(*left),
-                    &Value::Decimal(right.clone()),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(*left, right_value))
-        }
-        (Value::Decimal(left), Value::Float(right)) => {
-            if *right == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Decimal(left.clone()),
-                    &Value::Float(*right),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(left.to_f64_lossy(), *right))
-        }
-        (Value::Integer(left), Value::Integer(right)) => {
-            if *right == 0 {
-                return Err(zero_division_error(
-                    &Value::Integer(*left),
-                    &Value::Integer(*right),
-                    true,
-                ));
-            }
-            Ok(Value::Integer(left % right))
-        }
-        (Value::Float(left), Value::Float(right)) => {
-            if *right == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Float(*left),
-                    &Value::Float(*right),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(*left, *right))
-        }
-        (Value::Integer(left), Value::Float(right)) => {
-            if *right == 0.0 {
-                return Err(zero_division_error(
-                    &Value::Integer(*left),
-                    &Value::Float(*right),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(*left as f64, *right))
-        }
-        (Value::Float(left), Value::Integer(right)) => {
-            if *right == 0 {
-                return Err(zero_division_error(
-                    &Value::Float(*left),
-                    &Value::Integer(*right),
-                    true,
-                ));
-            }
-            Ok(modulo_floats(*left, *right as f64))
-        }
-        _ => Err(binary_type_error(
+    let (Some(dividend), Some(divisor)) = (numeric_to_f64_lossy(left), numeric_to_f64_lossy(right))
+    else {
+        return Err(binary_type_error(
             left,
             right,
             "cannot be divided (remainder)",
-        )),
+        ));
+    };
+    if dividend.is_nan() || divisor.is_nan() {
+        return Ok(Value::Float(f64::NAN));
     }
-}
-
-fn modulo_floats(left: f64, right: f64) -> Value {
-    // jq prints `infinite` as `f64::MAX` and carries a quirky remainder for `-infinite % infinite`.
-    if left == -f64::MAX && right == f64::MAX {
-        return Value::Integer(-1);
+    let divisor = divisor as i64;
+    if divisor == 0 {
+        return Err(zero_division_error(left, right, true));
     }
-    normalize_number_value(left % right)
+    Ok(Value::Integer(
+        (dividend as i64).checked_rem(divisor).unwrap_or(0),
+    ))
 }
 
 fn value_has(input: &Value, key: &Value) -> Result<bool, AqError> {
-    let input = input.untagged();
-    let key = key.untagged();
-    match (input, key) {
-        (Value::Object(values), Value::String(key)) => Ok(values.contains_key(key)),
-        (Value::Array(values), Value::Integer(index)) => {
-            Ok(resolve_index(*index as isize, values.len()).is_some())
+    let (input, key) = (input.untagged(), key.untagged());
+    match (input, key, numeric_to_f64_lossy(key)) {
+        (Value::Object(values), Value::String(key), _) => Ok(values.contains_key(key)),
+        // jq truncates the index and only counts in-bounds, non-negative ones.
+        (Value::Array(values), _, Some(index)) => {
+            let index = index.trunc();
+            Ok(index >= 0.0 && index < values.len() as f64)
         }
-        (Value::Array(values), Value::Decimal(index)) => Ok(decimal_index_value(index)
-            .and_then(|index| isize::try_from(index).ok())
-            .and_then(|index| resolve_index(index, values.len()))
-            .is_some()),
-        (Value::Array(values), Value::Float(index))
-            if index.is_finite()
-                && index.fract() == 0.0
-                && *index >= isize::MIN as f64
-                && *index <= isize::MAX as f64 =>
-        {
-            Ok(resolve_index(*index as isize, values.len()).is_some())
-        }
-        (Value::Array(_), Value::Float(_)) => Ok(false),
-        (Value::Array(_), other) => Err(AqError::Query(format!(
-            "has expects integer indices for arrays, got {}",
-            kind_name(other)
-        ))),
-        (other, _) => Err(AqError::Query(format!(
-            "has is not defined for {}",
-            kind_name(other)
+        (Value::Null, _, _) => Ok(false),
+        _ => Err(AqError::Query(format!(
+            "Cannot check whether {} has a {} key",
+            index_kind_name(input),
+            index_kind_name(key)
         ))),
     }
-}
-
-fn decimal_index_value(value: &DecimalValue) -> Option<i64> {
-    value.as_i64_exact().or_else(|| {
-        let (whole, fractional) = value.rendered().split_once('.')?;
-        if fractional.chars().all(|digit| digit == '0') {
-            whole.parse::<i64>().ok()
-        } else {
-            None
-        }
-    })
 }
 
 fn inside_of(
@@ -17771,25 +15743,18 @@ fn inside_of(
     }
 }
 
-fn isempty_of(
-    input: &Value,
-    expr: &Expr,
-    bindings: &Bindings,
-    context: &EvaluationContext,
-) -> Result<bool, AqError> {
-    match expr {
-        Expr::Subquery(query) => {
-            Ok(evaluate_query_up_to(query, input, bindings, context, 1)?.is_empty())
-        }
-        _ => Ok(evaluate_expr(expr, input, bindings, context)?.is_empty()),
-    }
+fn contains_value(input: &Value, expected: &Value) -> Result<bool, AqError> {
+    contains_value_at(input, expected, 0).map_err(|TooDeep| TooDeep::error("Containment check"))
 }
 
-fn contains_value(input: &Value, expected: &Value) -> Result<bool, AqError> {
+fn contains_value_at(input: &Value, expected: &Value, depth: usize) -> Result<bool, TooDeep> {
     let input = input.untagged();
     let expected = expected.untagged();
-    if input == expected {
+    if values_equal_at(input, expected, depth, false)? {
         return Ok(true);
+    }
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
     }
     match (input, expected) {
         (Value::String(input), Value::String(expected)) => Ok(input.contains(expected)),
@@ -17804,10 +15769,10 @@ fn contains_value(input: &Value, expected: &Value) -> Result<bool, AqError> {
                     })
                 }));
             }
-            for expected_item in expected {
+            for expected_item in expected.iter() {
                 let mut found = false;
-                for input_item in input {
-                    if contains_value(input_item, expected_item)? {
+                for input_item in input.iter() {
+                    if contains_value_at(input_item, expected_item, depth + 1)? {
                         found = true;
                         break;
                     }
@@ -17823,11 +15788,11 @@ fn contains_value(input: &Value, expected: &Value) -> Result<bool, AqError> {
             if input.len() < expected.len() {
                 return Ok(false);
             }
-            for (key, expected_value) in expected {
+            for (key, expected_value) in expected.iter() {
                 let Some(input_value) = input.get(key) else {
                     return Ok(false);
                 };
-                if !contains_value(input_value, expected_value)? {
+                if !contains_value_at(input_value, expected_value, depth + 1)? {
                     return Ok(false);
                 }
             }
@@ -17867,68 +15832,98 @@ fn contains_simple_scalar_value(input: &Value, expected: &Value) -> Option<bool>
     }
 }
 
-fn compare_sort_values(left: &Value, right: &Value) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-
-    let left = left.untagged();
-    let right = right.untagged();
-    match (left, right) {
-        (Value::Null, Value::Null) => Ordering::Equal,
-        (Value::Null, _) => Ordering::Less,
-        (_, Value::Null) => Ordering::Greater,
-        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
-        (Value::Bool(_), _) => Ordering::Less,
-        (_, Value::Bool(_)) => Ordering::Greater,
-        (Value::Integer(_), Value::Integer(_))
-        | (Value::Integer(_), Value::Decimal(_))
-        | (Value::Decimal(_), Value::Integer(_))
-        | (Value::Decimal(_), Value::Decimal(_))
-        | (Value::Float(_), Value::Float(_))
-        | (Value::Integer(_), Value::Float(_))
-        | (Value::Float(_), Value::Integer(_))
-        | (Value::Decimal(_), Value::Float(_))
-        | (Value::Float(_), Value::Decimal(_)) => compare_numeric_order(left, right),
-        (Value::Integer(_) | Value::Decimal(_) | Value::Float(_), _) => Ordering::Less,
-        (_, Value::Integer(_) | Value::Decimal(_) | Value::Float(_)) => Ordering::Greater,
-        (Value::String(left), Value::String(right)) => left.cmp(right),
-        (Value::String(_), _) => Ordering::Less,
-        (_, Value::String(_)) => Ordering::Greater,
-        (Value::Array(left), Value::Array(right)) => compare_sort_arrays(left, right),
-        (Value::Array(_), _) => Ordering::Less,
-        (_, Value::Array(_)) => Ordering::Greater,
-        (Value::Object(left), Value::Object(right)) => compare_sort_objects(left, right),
-        (Value::Object(_), _) => Ordering::Less,
-        (_, Value::Object(_)) => Ordering::Greater,
-        (Value::Bytes(left), Value::Bytes(right)) => left.cmp(right),
-        (Value::Bytes(_), _) => Ordering::Less,
-        (_, Value::Bytes(_)) => Ordering::Greater,
-        (Value::DateTime(left), Value::DateTime(right)) => left.cmp(right),
-        (Value::DateTime(_), _) => Ordering::Less,
-        (_, Value::DateTime(_)) => Ordering::Greater,
-        (Value::Date(left), Value::Date(right)) => left.cmp(right),
-        _ => unreachable!("untagged values should not be tagged"),
+fn value_order_rank(value: &Value) -> u8 {
+    match value {
+        Value::Null => 0,
+        Value::Bool(_) => 1,
+        Value::Integer(_) | Value::Decimal(_) | Value::Float(_) => 2,
+        Value::String(_) => 3,
+        Value::Array(_) => 4,
+        Value::Object(_) => 5,
+        Value::Bytes(_) => 6,
+        Value::DateTime(_) => 7,
+        Value::Date(_) => 8,
+        Value::Tagged { value, .. } => value_order_rank(value),
     }
 }
 
-fn compare_sort_arrays(left: &[Value], right: &[Value]) -> std::cmp::Ordering {
+/// How deep jq lets comparison, equality, containment, merging, and paths
+/// recurse before failing with "... too deep".
+const MAX_VALUE_DEPTH: usize = 10_000;
+
+/// A recursive operation went past `MAX_VALUE_DEPTH`.
+struct TooDeep;
+
+impl TooDeep {
+    /// The error jq reports, such as "Comparison too deep".
+    fn error(operation: &str) -> AqError {
+        AqError::Query(format!("{operation} too deep"))
+    }
+}
+
+/// jq's total order: null < false < true < numbers < strings < arrays < objects.
+/// Values nested past `MAX_VALUE_DEPTH` compare equal; `sort_by_jq_order`
+/// reports them as jq does.
+fn compare_sort_values(left: &Value, right: &Value) -> std::cmp::Ordering {
+    compare_values_at(left, right, 0).unwrap_or(std::cmp::Ordering::Equal)
+}
+
+fn compare_values_at(
+    left: &Value,
+    right: &Value,
+    depth: usize,
+) -> Result<std::cmp::Ordering, TooDeep> {
+    let left = left.untagged();
+    let right = right.untagged();
+    Ok(match (left, right) {
+        (Value::Bool(left), Value::Bool(right)) => left.cmp(right),
+        (Value::String(left), Value::String(right)) => left.cmp(right),
+        (Value::Array(left), Value::Array(right)) => compare_sort_arrays(left, right, depth)?,
+        (Value::Object(left), Value::Object(right)) => compare_sort_objects(left, right, depth)?,
+        (Value::Bytes(left), Value::Bytes(right)) => left.cmp(right),
+        (Value::DateTime(left), Value::DateTime(right)) => left.cmp(right),
+        (Value::Date(left), Value::Date(right)) => left.cmp(right),
+        _ => {
+            let (left_rank, right_rank) = (value_order_rank(left), value_order_rank(right));
+            if left_rank == 2 && right_rank == 2 {
+                compare_numeric_order(left, right)
+            } else {
+                left_rank.cmp(&right_rank)
+            }
+        }
+    })
+}
+
+fn compare_sort_arrays(
+    left: &[Value],
+    right: &[Value],
+    depth: usize,
+) -> Result<std::cmp::Ordering, TooDeep> {
     use std::cmp::Ordering;
 
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
+    }
     for (left_value, right_value) in left.iter().zip(right.iter()) {
-        let ordering = compare_sort_values(left_value, right_value);
+        let ordering = compare_values_at(left_value, right_value, depth + 1)?;
         if ordering != Ordering::Equal {
-            return ordering;
+            return Ok(ordering);
         }
     }
 
-    left.len().cmp(&right.len())
+    Ok(left.len().cmp(&right.len()))
 }
 
 fn compare_sort_objects(
-    left: &IndexMap<String, Value>,
-    right: &IndexMap<String, Value>,
-) -> std::cmp::Ordering {
+    left: &ObjectMap,
+    right: &ObjectMap,
+    depth: usize,
+) -> Result<std::cmp::Ordering, TooDeep> {
     use std::cmp::Ordering;
 
+    if depth > MAX_VALUE_DEPTH {
+        return Err(TooDeep);
+    }
     let mut left_keys: Vec<&String> = left.keys().collect();
     let mut right_keys: Vec<&String> = right.keys().collect();
     left_keys.sort();
@@ -17937,13 +15932,13 @@ fn compare_sort_objects(
     for (left_key, right_key) in left_keys.iter().zip(right_keys.iter()) {
         let ordering = left_key.cmp(right_key);
         if ordering != Ordering::Equal {
-            return ordering;
+            return Ok(ordering);
         }
     }
 
     let key_ordering = left_keys.len().cmp(&right_keys.len());
     if key_ordering != Ordering::Equal {
-        return key_ordering;
+        return Ok(key_ordering);
     }
 
     for key in left_keys {
@@ -17953,13 +15948,92 @@ fn compare_sort_objects(
         let Some(right_value) = right.get(key) else {
             continue;
         };
-        let ordering = compare_sort_values(left_value, right_value);
+        let ordering = compare_values_at(left_value, right_value, depth + 1)?;
         if ordering != Ordering::Equal {
-            return ordering;
+            return Ok(ordering);
         }
     }
 
-    Ordering::Equal
+    Ok(Ordering::Equal)
+}
+
+/// Sorts `items` by `key` in jq's order, failing as jq does when a
+/// comparison recurses too deep.
+fn sort_by_jq_order<T>(items: &mut [T], key: impl Fn(&T) -> &Value) -> Result<(), AqError> {
+    let mut too_deep = false;
+    items.sort_by(|left, right| {
+        compare_values_at(key(left), key(right), 0).unwrap_or_else(|TooDeep| {
+            too_deep = true;
+            std::cmp::Ordering::Equal
+        })
+    });
+    if too_deep {
+        Err(TooDeep::error("Comparison"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Equality as `==` sees it, failing as jq does past `MAX_VALUE_DEPTH`.
+/// `shared_is_equal` lets a value shared with itself compare equal without
+/// being walked; jq's `contains` always walks, so it passes `false`.
+fn values_equal_at(
+    left: &Value,
+    right: &Value,
+    depth: usize,
+    shared_is_equal: bool,
+) -> Result<bool, TooDeep> {
+    match (left.untagged(), right.untagged()) {
+        (Value::Array(left), Value::Array(right)) => {
+            if shared_is_equal && Arc::ptr_eq(left, right) {
+                return Ok(true);
+            }
+            if depth > MAX_VALUE_DEPTH {
+                return Err(TooDeep);
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (left, right) in left.iter().zip(right.iter()) {
+                if !values_equal_at(left, right, depth + 1, shared_is_equal)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Object(left), Value::Object(right)) => {
+            if shared_is_equal && Arc::ptr_eq(left, right) {
+                return Ok(true);
+            }
+            if depth > MAX_VALUE_DEPTH {
+                return Err(TooDeep);
+            }
+            if left.len() != right.len() {
+                return Ok(false);
+            }
+            for (key, left) in left.iter() {
+                let Some(right) = right.get(key) else {
+                    return Ok(false);
+                };
+                if !values_equal_at(left, right, depth + 1, shared_is_equal)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (left, right) => Ok(left == right),
+    }
+}
+
+/// Like `compare_sort_values`, except that jq's comparison operators treat
+/// `nan` as less than another `nan`.
+fn compare_operator_values(left: &Value, right: &Value) -> std::cmp::Ordering {
+    let ordering = compare_sort_values(left, right);
+    if ordering.is_eq() && numeric_to_f64_lossy(left).is_some_and(f64::is_nan) {
+        std::cmp::Ordering::Less
+    } else {
+        ordering
+    }
 }
 
 fn apply_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<bool, AqError> {
@@ -17974,41 +16048,15 @@ fn apply_binary_op(left: &Value, op: BinaryOp, right: &Value) -> Result<bool, Aq
         | BinaryOp::Or => Err(AqError::Query(
             "internal error: non-comparison operator reached comparison evaluator".to_string(),
         )),
-        BinaryOp::Eq => Ok(left == right),
-        BinaryOp::Ne => Ok(left != right),
-        BinaryOp::Lt => compare_values(left, right, |left, right| left < right),
-        BinaryOp::Le => compare_values(left, right, |left, right| left <= right),
-        BinaryOp::Gt => compare_values(left, right, |left, right| left > right),
-        BinaryOp::Ge => compare_values(left, right, |left, right| left >= right),
-    }
-}
-
-fn compare_values(
-    left: &Value,
-    right: &Value,
-    cmp: impl Fn(std::cmp::Ordering, std::cmp::Ordering) -> bool,
-) -> Result<bool, AqError> {
-    match (left, right) {
-        (Value::Integer(_), Value::Integer(_))
-        | (Value::Integer(_), Value::Decimal(_))
-        | (Value::Decimal(_), Value::Integer(_))
-        | (Value::Decimal(_), Value::Decimal(_))
-        | (Value::Float(_), Value::Float(_))
-        | (Value::Integer(_), Value::Float(_))
-        | (Value::Float(_), Value::Integer(_))
-        | (Value::Decimal(_), Value::Float(_))
-        | (Value::Float(_), Value::Decimal(_)) => Ok(cmp(
-            compare_numeric_order(left, right),
-            std::cmp::Ordering::Equal,
-        )),
-        (Value::String(left), Value::String(right)) => {
-            Ok(cmp(left.cmp(right), std::cmp::Ordering::Equal))
+        BinaryOp::Eq | BinaryOp::Ne => {
+            let equal = values_equal_at(left, right, 0, true)
+                .map_err(|TooDeep| TooDeep::error("Equality check"))?;
+            Ok(equal == (op == BinaryOp::Eq))
         }
-        _ => Err(AqError::Query(format!(
-            "cannot compare {} with {}",
-            kind_name(left),
-            kind_name(right)
-        ))),
+        BinaryOp::Lt => Ok(compare_operator_values(left, right).is_lt()),
+        BinaryOp::Le => Ok(compare_operator_values(left, right).is_le()),
+        BinaryOp::Gt => Ok(compare_operator_values(left, right).is_gt()),
+        BinaryOp::Ge => Ok(compare_operator_values(left, right).is_ge()),
     }
 }
 
@@ -18021,6 +16069,7 @@ struct Parser<'a> {
     options: ParseOptions,
     module_loader: Rc<RefCell<ModuleLoader>>,
     allow_directives_only: bool,
+    stack_base: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -18034,11 +16083,12 @@ impl<'a> Parser<'a> {
             chars: input.chars().collect(),
             input,
             index: 0,
-            known_functions: IndexMap::new(),
+            known_functions: IndexMap::default(),
             parameter_names: BTreeSet::new(),
             options,
             module_loader,
             allow_directives_only,
+            stack_base: stack_address(),
         }
     }
 
@@ -18052,7 +16102,7 @@ impl<'a> Parser<'a> {
                         segments: Vec::new(),
                     })],
                 }],
-                imported_values: IndexMap::new(),
+                imported_values: IndexMap::default(),
                 module_info: None,
             });
         }
@@ -18085,8 +16135,8 @@ impl<'a> Parser<'a> {
     ) -> Result<Query, AqError> {
         let saved_functions = self.known_functions.clone();
         let mut functions = Vec::new();
-        let mut imported_values = IndexMap::new();
-        let mut module_metadata = IndexMap::new();
+        let mut imported_values = IndexMap::default();
+        let mut module_metadata = IndexMap::default();
         let mut module_deps = Vec::new();
         let mut module_defs = Vec::new();
         loop {
@@ -18203,6 +16253,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
     fn parse_function_def(&mut self) -> Result<FunctionDef, AqError> {
         self.expect_keyword("def")?;
         self.skip_ws();
@@ -18234,9 +16285,9 @@ impl<'a> Parser<'a> {
         }
         Ok(FunctionDef {
             name,
-            params: param_names,
-            body,
-            captured_values: IndexMap::new(),
+            params: param_names.into(),
+            body: Rc::new(body),
+            captured_values: IndexMap::default(),
         })
     }
 
@@ -18266,7 +16317,8 @@ impl<'a> Parser<'a> {
         Ok(params)
     }
 
-    fn parse_module_directive(&mut self) -> Result<IndexMap<String, Value>, AqError> {
+    #[inline(never)]
+    fn parse_module_directive(&mut self) -> Result<ObjectMap, AqError> {
         self.expect_keyword("module")?;
         self.skip_ws();
         let metadata = self.parse_metadata_value()?;
@@ -18278,6 +16330,7 @@ impl<'a> Parser<'a> {
         Ok(metadata)
     }
 
+    #[inline(never)]
     fn parse_import_directive(&mut self) -> Result<DirectiveImport, AqError> {
         self.expect_keyword("import")?;
         self.skip_ws();
@@ -18301,7 +16354,7 @@ impl<'a> Parser<'a> {
         });
         if is_data {
             let value = self.load_data_module_value(&module_name, search.as_deref())?;
-            let mut imported_values = IndexMap::new();
+            let mut imported_values = IndexMap::default();
             imported_values.insert(alias.clone(), value.clone());
             imported_values.insert(format!("{alias}::{alias}"), value);
             return Ok(DirectiveImport {
@@ -18316,11 +16369,12 @@ impl<'a> Parser<'a> {
         self.register_function_defs(&functions);
         Ok(DirectiveImport {
             functions,
-            imported_values: IndexMap::new(),
+            imported_values: IndexMap::default(),
             dependency,
         })
     }
 
+    #[inline(never)]
     fn parse_include_directive(&mut self) -> Result<DirectiveImport, AqError> {
         self.expect_keyword("include")?;
         self.skip_ws();
@@ -18332,7 +16386,7 @@ impl<'a> Parser<'a> {
         self.register_function_defs(&query.functions);
         Ok(DirectiveImport {
             functions: query.functions,
-            imported_values: IndexMap::new(),
+            imported_values: IndexMap::default(),
             dependency: Some(ModuleDependency {
                 alias: None,
                 is_data: false,
@@ -18379,9 +16433,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_optional_metadata_value(
-        &mut self,
-    ) -> Result<Option<IndexMap<String, Value>>, AqError> {
+    fn parse_optional_metadata_value(&mut self) -> Result<Option<ObjectMap>, AqError> {
         self.skip_ws();
         if self.peek().is_none() || self.peek() == Some(';') {
             Ok(None)
@@ -18390,7 +16442,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_metadata_value(&mut self) -> Result<IndexMap<String, Value>, AqError> {
+    fn parse_metadata_value(&mut self) -> Result<ObjectMap, AqError> {
         let raw = self.capture_metadata_expr()?;
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -18414,7 +16466,7 @@ impl<'a> Parser<'a> {
             ));
         };
         if let Value::Object(object) = value {
-            return Ok(object.clone());
+            return Ok(IndexMap::clone(object));
         }
         Err(AqError::InvalidExpression(
             "module metadata must be an object".to_string(),
@@ -18585,7 +16637,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Subquery(Box::new(Query {
             functions: Vec::new(),
             outputs,
-            imported_values: IndexMap::new(),
+            imported_values: IndexMap::default(),
             module_info: None,
         })))
     }
@@ -18715,6 +16767,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_local_def_expr(
         &mut self,
         allow_binding: bool,
@@ -18732,6 +16785,7 @@ impl<'a> Parser<'a> {
         )))
     }
 
+    #[inline(never)]
     fn parse_label_expr(
         &mut self,
         terminator: Option<char>,
@@ -18790,6 +16844,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
     fn parse_if_expr(&mut self) -> Result<Expr, AqError> {
         self.skip_ws();
         let mut branches = Vec::new();
@@ -18826,6 +16881,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
     fn parse_try_expr(&mut self) -> Result<Expr, AqError> {
         let body = self.parse_unary()?;
         self.skip_ws();
@@ -18841,6 +16897,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
     fn parse_reduce_expr(&mut self) -> Result<Expr, AqError> {
         let source = self.parse_query_until_with_stops(None, &["as"], &[], false)?;
         self.skip_ws();
@@ -18865,6 +16922,7 @@ impl<'a> Parser<'a> {
         })
     }
 
+    #[inline(never)]
     fn parse_foreach_expr(&mut self) -> Result<Expr, AqError> {
         let source = self.parse_query_until_with_stops(None, &["as"], &[], false)?;
         self.skip_ws();
@@ -18901,6 +16959,17 @@ impl<'a> Parser<'a> {
         let mut expr = self.parse_or()?;
         loop {
             self.skip_ws();
+            // Outside destructuring, `a ?// b` means `a? // b`.
+            if self.peek() == Some('?')
+                && self.peek_n(1) == Some('/')
+                && self.peek_n(2) == Some('/')
+            {
+                self.index += 1;
+                expr = Expr::Try {
+                    body: Box::new(expr),
+                    catch: None,
+                };
+            }
             if self.peek() != Some('/')
                 || self.peek_n(1) != Some('/')
                 || self.peek_n(2) == Some('=')
@@ -19118,6 +17187,9 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_primary_expr(&mut self) -> Result<Expr, AqError> {
+        ensure_stack_headroom(self.stack_base).map_err(|_| {
+            AqError::InvalidExpression("expression is nested too deeply".to_string())
+        })?;
         self.skip_ws();
         if self.consume_keyword("if") {
             self.skip_ws();
@@ -19176,6 +17248,7 @@ impl<'a> Parser<'a> {
         self.parse_postfix_expr(expr)
     }
 
+    #[inline(never)]
     fn parse_format_expr(&mut self) -> Result<Expr, AqError> {
         self.expect('@')?;
         let Some(value) = self.peek() else {
@@ -19189,22 +17262,10 @@ impl<'a> Parser<'a> {
             )));
         }
         let name = self.parse_identifier_key()?;
-        let operator = match name.as_str() {
-            "json" => FormatOperator::Json,
-            "text" => FormatOperator::Text,
-            "csv" => FormatOperator::Csv,
-            "tsv" => FormatOperator::Tsv,
-            "html" => FormatOperator::Html,
-            "uri" => FormatOperator::Uri,
-            "urid" => FormatOperator::Urid,
-            "sh" => FormatOperator::Sh,
-            "base64" => FormatOperator::Base64,
-            "base64d" => FormatOperator::Base64d,
-            _ => {
-                return Err(AqError::InvalidExpression(format!(
-                    "unknown format expression `@{name}`"
-                )))
-            }
+        let Some(operator) = FormatOperator::from_name(&name) else {
+            return Err(AqError::InvalidExpression(format!(
+                "unknown format expression `@{name}`"
+            )));
         };
         self.skip_ws();
         if self.peek() == Some('"') {
@@ -19215,6 +17276,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_string_expr(&mut self) -> Result<Expr, AqError> {
         let parts = self.parse_interpolated_string_parts("string literal")?;
         if parts.is_empty() {
@@ -19549,6 +17611,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Array(vec![Expr::Subquery(Box::new(query))]))
     }
 
+    #[inline(never)]
     fn parse_object(&mut self) -> Result<Expr, AqError> {
         self.expect('{')?;
         self.skip_ws();
@@ -19600,8 +17663,19 @@ impl<'a> Parser<'a> {
                     Ok((ObjectKey::Static(key), value))
                 }
             }
-            Some('"') => {
-                let key = self.parse_string_expr()?;
+            Some('"' | '@') => {
+                let key = if self.peek() == Some('@') {
+                    match self.parse_format_expr()? {
+                        key @ Expr::FormatString { .. } => key,
+                        _ => {
+                            return Err(AqError::InvalidExpression(
+                                "object key format must be followed by a string".to_string(),
+                            ))
+                        }
+                    }
+                } else {
+                    self.parse_string_expr()?
+                };
                 self.skip_ws();
                 if self.consume(':') {
                     self.skip_ws();
@@ -19680,6 +17754,7 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline(never)]
     fn parse_number(&mut self) -> Result<Expr, AqError> {
         let start = self.index;
         while matches!(self.peek(), Some(value) if value.is_ascii_digit()) {
@@ -19718,6 +17793,7 @@ impl<'a> Parser<'a> {
         Ok(Expr::Literal(value))
     }
 
+    #[inline(never)]
     fn parse_identifier_expr(&mut self) -> Result<Expr, AqError> {
         let start = self.index;
         while let Some(value) = self.peek() {
@@ -19746,20 +17822,53 @@ impl<'a> Parser<'a> {
         let args = self.parse_optional_function_call_queries()?;
         let arity = args.len();
         if self.parameter_names.contains(&raw) && arity == 0 {
-            return Ok(Expr::FunctionCall { name: raw, args });
+            return Ok(Expr::FunctionCall {
+                name: raw,
+                args: args.into(),
+            });
         }
         if self.known_functions.contains_key(&FunctionKey {
             name: raw.clone(),
             arity,
         }) {
-            return Ok(Expr::FunctionCall { name: raw, args });
+            return Ok(Expr::FunctionCall {
+                name: raw,
+                args: args.into(),
+            });
         }
         self.index = saved_index;
         match raw.as_str() {
             "null" => Ok(Expr::Literal(Value::Null)),
             "true" => Ok(Expr::Literal(Value::Bool(true))),
             "false" => Ok(Expr::Literal(Value::Bool(false))),
-            "have_decnum" => Ok(Expr::Literal(Value::Bool(true))),
+            "have_decnum" | "have_literal_numbers" => Ok(Expr::Literal(Value::Bool(true))),
+            "get_search_list" => Ok(Expr::Literal(Value::array(
+                self.options
+                    .library_paths
+                    .iter()
+                    .map(|path| Value::String(path.display().to_string()))
+                    .collect(),
+            ))),
+            "get_prog_origin" => Ok(Expr::Literal(
+                self.options
+                    .module_dir
+                    .as_ref()
+                    .map_or(Value::Null, |dir| Value::String(dir.display().to_string())),
+            )),
+            "get_jq_origin" => Ok(Expr::Literal(
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|path| path.parent().map(|dir| dir.display().to_string()))
+                    .map_or(Value::Null, Value::String),
+            )),
+            "stderr" => Ok(Expr::Builtin(BuiltinExpr::Stderr)),
+            "halt" => Ok(Expr::Builtin(BuiltinExpr::Halt)),
+            "halt_error" => Ok(Expr::Builtin(BuiltinExpr::HaltError(
+                self.parse_optional_call_argument()?.map(Box::new),
+            ))),
+            "format" => Ok(Expr::Builtin(BuiltinExpr::FormatNamed(Box::new(
+                self.parse_required_call_argument()?,
+            )))),
             "length" => Ok(Expr::Builtin(BuiltinExpr::Length)),
             "utf8bytelength" => Ok(Expr::Builtin(BuiltinExpr::Utf8ByteLength)),
             "keys" => Ok(Expr::Builtin(BuiltinExpr::Keys)),
@@ -20005,8 +18114,8 @@ impl<'a> Parser<'a> {
             "now" => Ok(Expr::Builtin(BuiltinExpr::Now)),
             "input" => Ok(Expr::Builtin(BuiltinExpr::Input)),
             "inputs" => Ok(Expr::Builtin(BuiltinExpr::Inputs)),
-            "todate" => Ok(Expr::Builtin(BuiltinExpr::ToDate)),
-            "fromdate" => Ok(Expr::Builtin(BuiltinExpr::FromDate)),
+            "todate" | "todateiso8601" => Ok(Expr::Builtin(BuiltinExpr::ToDate)),
+            "fromdate" | "fromdateiso8601" => Ok(Expr::Builtin(BuiltinExpr::FromDate)),
             "to_datetime" => Ok(Expr::Builtin(BuiltinExpr::ToDateTime)),
             "gmtime" => Ok(Expr::Builtin(BuiltinExpr::GmTime)),
             "mktime" => Ok(Expr::Builtin(BuiltinExpr::MkTime)),
@@ -20027,37 +18136,36 @@ impl<'a> Parser<'a> {
                 None => Ok(Expr::Builtin(BuiltinExpr::Last)),
             },
             "limit" => {
-                let mut args = self.parse_semicolon_call_queries()?;
-                if args.len() != 2 {
+                let args = self.parse_semicolon_call_queries()?;
+                let Ok([count, expr]) = <[Query; 2]>::try_from(args) else {
                     return Err(AqError::InvalidExpression(
                         "limit expects exactly 2 arguments".to_string(),
                     ));
-                }
-                let expr = args.pop().expect("limit should have expr");
-                let count = args.pop().expect("limit should have count");
+                };
                 Ok(Expr::Builtin(BuiltinExpr::Limit {
                     count: Box::new(count),
                     expr: Box::new(expr),
                 }))
             }
             "nth" => {
-                let mut args = self.parse_semicolon_call_queries()?;
-                match args.len() {
-                    1 => Ok(Expr::Builtin(BuiltinExpr::Nth {
-                        indexes: Box::new(args.pop().expect("nth should have indexes")),
-                        expr: Box::new(identity_query()),
+                let args = self.parse_semicolon_call_queries()?;
+                match <[Query; 1]>::try_from(args) {
+                    // `nth($n)` is defined by jq as `.[$n]`.
+                    Ok([index]) => Ok(Expr::Path(PathExpr {
+                        segments: vec![Segment::Lookup {
+                            expr: Box::new(Expr::Subquery(Box::new(index))),
+                            optional: false,
+                        }],
                     })),
-                    2 => {
-                        let expr = args.pop().expect("nth should have expr");
-                        let indexes = args.pop().expect("nth should have indexes");
-                        Ok(Expr::Builtin(BuiltinExpr::Nth {
+                    Err(args) => match <[Query; 2]>::try_from(args) {
+                        Ok([indexes, expr]) => Ok(Expr::Builtin(BuiltinExpr::Nth {
                             indexes: Box::new(indexes),
                             expr: Box::new(expr),
-                        }))
-                    }
-                    _ => Err(AqError::InvalidExpression(
-                        "nth expects 1 or 2 arguments".to_string(),
-                    )),
+                        })),
+                        Err(_) => Err(AqError::InvalidExpression(
+                            "nth expects 1 or 2 arguments".to_string(),
+                        )),
+                    },
                 }
             }
             "tostring" => Ok(Expr::Builtin(BuiltinExpr::ToString)),
@@ -20453,25 +18561,13 @@ impl<'a> Parser<'a> {
                 }
             }
             "sub" => {
-                let mut args = self.parse_semicolon_call_queries()?;
-                match args.len() {
-                    2 => {
-                        let replacement = args.pop().expect("sub should have replacement");
-                        let regex = args.pop().expect("sub should have regex");
+                let mut args = self.parse_semicolon_call_queries()?.into_iter();
+                match (args.next(), args.next(), args.next(), args.next()) {
+                    (Some(regex), Some(replacement), flags, None) => {
                         Ok(Expr::Builtin(BuiltinExpr::Sub {
                             regex: Box::new(regex),
                             replacement: Box::new(replacement),
-                            flags: None,
-                        }))
-                    }
-                    3 => {
-                        let flags = args.pop().expect("sub should have flags");
-                        let replacement = args.pop().expect("sub should have replacement");
-                        let regex = args.pop().expect("sub should have regex");
-                        Ok(Expr::Builtin(BuiltinExpr::Sub {
-                            regex: Box::new(regex),
-                            replacement: Box::new(replacement),
-                            flags: Some(Box::new(flags)),
+                            flags: flags.map(Box::new),
                         }))
                     }
                     _ => Err(AqError::InvalidExpression(
@@ -20480,25 +18576,13 @@ impl<'a> Parser<'a> {
                 }
             }
             "gsub" => {
-                let mut args = self.parse_semicolon_call_queries()?;
-                match args.len() {
-                    2 => {
-                        let replacement = args.pop().expect("gsub should have replacement");
-                        let regex = args.pop().expect("gsub should have regex");
+                let mut args = self.parse_semicolon_call_queries()?.into_iter();
+                match (args.next(), args.next(), args.next(), args.next()) {
+                    (Some(regex), Some(replacement), flags, None) => {
                         Ok(Expr::Builtin(BuiltinExpr::Gsub {
                             regex: Box::new(regex),
                             replacement: Box::new(replacement),
-                            flags: None,
-                        }))
-                    }
-                    3 => {
-                        let flags = args.pop().expect("gsub should have flags");
-                        let replacement = args.pop().expect("gsub should have replacement");
-                        let regex = args.pop().expect("gsub should have regex");
-                        Ok(Expr::Builtin(BuiltinExpr::Gsub {
-                            regex: Box::new(regex),
-                            replacement: Box::new(replacement),
-                            flags: Some(Box::new(flags)),
+                            flags: flags.map(Box::new),
                         }))
                     }
                     _ => Err(AqError::InvalidExpression(
@@ -20568,17 +18652,55 @@ impl<'a> Parser<'a> {
                 let expr = self.parse_required_call_argument()?;
                 Ok(Expr::Builtin(BuiltinExpr::Indices(Box::new(expr))))
             }
+            "_strindices" => {
+                let expr = self.parse_required_call_argument()?;
+                Ok(Expr::Builtin(BuiltinExpr::StrIndices(Box::new(expr))))
+            }
             _ => {
                 let args = self.parse_optional_function_call_queries()?;
                 let arity = args.len();
                 if self.parameter_names.contains(&raw) && arity == 0 {
-                    return Ok(Expr::FunctionCall { name: raw, args });
+                    return Ok(Expr::FunctionCall {
+                        name: raw,
+                        args: args.into(),
+                    });
                 }
                 if self.known_functions.contains_key(&FunctionKey {
                     name: raw.clone(),
                     arity,
                 }) {
-                    return Ok(Expr::FunctionCall { name: raw, args });
+                    return Ok(Expr::FunctionCall {
+                        name: raw,
+                        args: args.into(),
+                    });
+                }
+                if let (Some(function), 0) = (MathFunction::from_name(&raw), arity) {
+                    return Ok(Expr::Builtin(BuiltinExpr::Math(function)));
+                }
+                if raw == "fma" && arity == 3 {
+                    if let Ok(args) = <[Query; 3]>::try_from(args) {
+                        return Ok(Expr::Builtin(BuiltinExpr::Fma(Box::new(args))));
+                    }
+                    return Err(AqError::InvalidExpression(
+                        "internal error: fma arguments did not parse".to_string(),
+                    ));
+                }
+                if let Some(function) = MathFunction2::from_name(&raw) {
+                    if let Ok([left, right]) = <[Query; 2]>::try_from(args) {
+                        return Ok(Expr::Builtin(BuiltinExpr::Math2 {
+                            function,
+                            left: Box::new(left),
+                            right: Box::new(right),
+                        }));
+                    }
+                }
+                match (raw.as_str(), arity) {
+                    ("localtime", 0) => return Ok(Expr::Builtin(BuiltinExpr::LocalTime)),
+                    ("input_filename", 0) => return Ok(Expr::Builtin(BuiltinExpr::InputFilename)),
+                    ("input_line_number", 0) => {
+                        return Ok(Expr::Builtin(BuiltinExpr::InputLineNumber))
+                    }
+                    _ => {}
                 }
                 Err(AqError::InvalidExpression(format!(
                     "unsupported identifier `{raw}` in expression"
@@ -20808,6 +18930,7 @@ impl<'a> Parser<'a> {
         );
         parser.known_functions = self.known_functions.clone();
         parser.parameter_names = self.parameter_names.clone();
+        parser.stack_base = self.stack_base;
         parser.parse_query()
     }
 
@@ -21052,12 +19175,22 @@ fn identity_query() -> Query {
                 segments: Vec::new(),
             })],
         }],
-        imported_values: IndexMap::new(),
+        imported_values: IndexMap::default(),
         module_info: None,
     }
 }
 
 const SUPPORTED_BUILTINS: &[&str] = &[
+    "IN/1",
+    "IN/2",
+    "INDEX/1",
+    "INDEX/2",
+    "JOIN/2",
+    "JOIN/3",
+    "JOIN/4",
+    "abs/0",
+    "acos/0",
+    "acosh/0",
     "add/0",
     "add/1",
     "all/0",
@@ -21069,79 +19202,126 @@ const SUPPORTED_BUILTINS: &[&str] = &[
     "arrays/0",
     "ascii_downcase/0",
     "ascii_upcase/0",
-    "abs/0",
+    "asin/0",
+    "asinh/0",
+    "atan/0",
+    "atan2/2",
+    "atanh/0",
     "avg/0",
-    "bsearch/1",
     "booleans/0",
+    "bsearch/1",
     "builtins/0",
+    "capture/1",
+    "capture/2",
+    "cbrt/0",
     "ceil/0",
+    "columns/0",
     "combinations/0",
     "combinations/1",
     "contains/1",
+    "copysign/2",
+    "cos/0",
+    "cosh/0",
     "count_by/1",
     "csv_header/0",
     "csv_header/1",
-    "columns/0",
     "debug/0",
     "debug/1",
     "del/1",
     "delpaths/1",
+    "drem/2",
     "drop_nulls/0",
     "drop_nulls/1",
     "empty/0",
     "endswith/1",
     "env/0",
+    "erf/0",
+    "erfc/0",
     "error/0",
     "error/1",
     "exp/0",
+    "exp10/0",
     "exp2/0",
     "explode/0",
+    "expm1/0",
     "fabs/0",
+    "fdim/2",
+    "finites/0",
     "first/0",
     "first/1",
     "flatten/0",
     "flatten/1",
     "floor/0",
-    "fromdate/0",
+    "fma/3",
+    "fmax/2",
+    "fmin/2",
+    "fmod/2",
+    "format/1",
+    "frexp/0",
     "from_entries/0",
+    "fromdate/0",
+    "fromdateiso8601/0",
     "fromjson/0",
-    "gmtime/0",
+    "fromstream/1",
+    "gamma/0",
+    "get_jq_origin/0",
+    "get_prog_origin/0",
+    "get_search_list/0",
     "getpath/1",
+    "gmtime/0",
     "group_by/1",
-    "histogram/1",
+    "gsub/2",
+    "gsub/3",
+    "halt/0",
+    "halt_error/0",
+    "halt_error/1",
     "has/1",
-    "IN/1",
-    "IN/2",
-    "INDEX/1",
-    "INDEX/2",
+    "have_decnum/0",
+    "have_literal_numbers/0",
+    "histogram/1",
+    "hypot/2",
     "implode/0",
-    "input/0",
-    "inputs/0",
     "in/1",
     "index/1",
     "indices/1",
+    "infinite/0",
+    "input/0",
+    "input_filename/0",
+    "input_line_number/0",
+    "inputs/0",
     "inside/1",
     "isempty/1",
+    "isfinite/0",
+    "isinfinite/0",
+    "isnan/0",
+    "isnormal/0",
     "iterables/0",
-    "JOIN/2",
-    "JOIN/3",
-    "JOIN/4",
+    "j0/0",
+    "j1/0",
+    "jn/2",
     "join/1",
     "keys/0",
     "keys_unsorted/0",
     "last/0",
     "last/1",
+    "ldexp/2",
     "leaf_paths/0",
     "length/0",
+    "lgamma/0",
+    "lgamma_r/0",
     "limit/2",
+    "localtime/0",
     "log/0",
     "log10/0",
+    "log1p/0",
     "log2/0",
+    "logb/0",
     "ltrim/0",
-    "trimstr/1",
     "ltrimstr/1",
     "map/1",
     "map_values/1",
+    "match/1",
+    "match/2",
     "max/0",
     "max_by/1",
     "median/0",
@@ -21149,26 +19329,28 @@ const SUPPORTED_BUILTINS: &[&str] = &[
     "merge/2",
     "merge_all/0",
     "merge_all/1",
-    "modulemeta/0",
-    "mktime/0",
-    "match/1",
-    "match/2",
     "min/0",
     "min_by/1",
-    "percentile/1",
+    "mktime/0",
+    "modf/0",
+    "modulemeta/0",
+    "nan/0",
+    "nearbyint/0",
+    "nextafter/2",
+    "nexttoward/2",
+    "normals/0",
+    "not/0",
+    "now/0",
     "nth/1",
     "nth/2",
-    "now/0",
     "nulls/0",
     "numbers/0",
     "objects/0",
-    "rename/2",
+    "omit/1",
     "path/1",
     "paths/0",
     "paths/1",
-    "truncate_stream/1",
-    "fromstream/1",
-    "tostream/0",
+    "percentile/1",
     "pick/1",
     "pow/2",
     "range/1",
@@ -21177,17 +19359,25 @@ const SUPPORTED_BUILTINS: &[&str] = &[
     "recurse/0",
     "recurse/1",
     "recurse/2",
+    "remainder/2",
+    "rename/2",
     "repeat/1",
     "reverse/0",
     "rindex/1",
+    "rint/0",
     "round/0",
     "rtrim/0",
     "rtrimstr/1",
     "scalars/0",
+    "scalb/2",
+    "scalbln/2",
     "scan/1",
     "scan/2",
     "select/1",
     "setpath/2",
+    "significand/0",
+    "sin/0",
+    "sinh/0",
     "skip/1",
     "skip/2",
     "sort/0",
@@ -21199,61 +19389,61 @@ const SUPPORTED_BUILTINS: &[&str] = &[
     "split/2",
     "splits/1",
     "splits/2",
-    "strftime/1",
-    "strflocaltime/1",
-    "strptime/1",
     "sqrt/0",
     "startswith/1",
     "stddev/0",
+    "stderr/0",
+    "strflocaltime/1",
+    "strftime/1",
     "strings/0",
+    "strptime/1",
     "sub/2",
     "sub/3",
-    "sin/0",
+    "take/1",
+    "tan/0",
+    "tanh/0",
     "test/1",
     "test/2",
-    "omit/1",
-    "take/1",
-    "cos/0",
-    "tan/0",
-    "asin/0",
-    "acos/0",
-    "atan/0",
-    "infinite/0",
-    "isnan/0",
-    "nan/0",
+    "tgamma/0",
     "to_bool/0",
-    "toboolean/0",
     "to_datetime/0",
     "to_entries/0",
     "to_number/0",
-    "tojson/0",
+    "toboolean/0",
     "todate/0",
+    "todateiso8601/0",
+    "tojson/0",
     "tonumber/0",
+    "tostream/0",
+    "tostring/0",
     "transpose/0",
     "trim/0",
+    "trimstr/1",
+    "trunc/0",
+    "truncate_stream/1",
     "type/0",
-    "utf8bytelength/0",
+    "uniq_by/1",
     "unique/0",
     "unique_by/1",
-    "uniq_by/1",
     "until/2",
+    "utf8bytelength/0",
     "values/0",
     "walk/1",
     "while/2",
     "with_entries/1",
     "xml_attr/0",
     "xml_attr/1",
+    "y0/0",
+    "y1/0",
     "yaml_tag/0",
     "yaml_tag/1",
-    "capture/1",
-    "capture/2",
-    "gsub/2",
-    "gsub/3",
+    "yn/2",
 ];
 
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::rc::Rc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use indexmap::IndexMap;
@@ -21338,7 +19528,7 @@ mod tests {
                         ]
                     })]
                 }],
-                imported_values: IndexMap::new(),
+                imported_values: IndexMap::default(),
                 module_info: None,
             }
         );
@@ -21768,15 +19958,15 @@ mod tests {
         assert!(query.functions[0].params.is_empty());
         assert_eq!(query.functions[1].name, "pair");
         assert_eq!(
-            query.functions[1].params,
-            vec!["a".to_string(), "b".to_string()]
+            &*query.functions[1].params,
+            ["a".to_string(), "b".to_string()]
         );
         assert_eq!(query.outputs.len(), 2);
         assert_eq!(
             query.outputs[0].stages[0],
             Expr::FunctionCall {
                 name: "foo".to_string(),
-                args: Vec::new(),
+                args: Rc::from([]),
             }
         );
         match &query.outputs[1].stages[0] {
@@ -21793,8 +19983,8 @@ mod tests {
         let query = parse("def sum($a; $b): $a + $b; sum(.; . * 2)").expect("query should parse");
         assert_eq!(query.functions.len(), 1);
         assert_eq!(
-            query.functions[0].params,
-            vec!["a".to_string(), "b".to_string()]
+            &*query.functions[0].params,
+            ["a".to_string(), "b".to_string()]
         );
     }
 
@@ -21867,7 +20057,7 @@ mod tests {
                                     right: Box::new(Expr::Literal(Value::String("p".to_string(),))),
                                 }],
                             }],
-                            imported_values: IndexMap::new(),
+                            imported_values: IndexMap::default(),
                             module_info: None,
                         })))),
                         bind_name: None,
@@ -21952,7 +20142,7 @@ mod tests {
                                 }],
                             })],
                         }],
-                        imported_values: IndexMap::new(),
+                        imported_values: IndexMap::default(),
                         module_info: None,
                     }))),
                     optional: false,
@@ -22035,7 +20225,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::String("alice".to_string()),
                 Value::Integer(30)
             ])]
@@ -22067,7 +20257,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![Value::Integer(2), Value::Integer(3)])]
+            vec![Value::array(vec![Value::Integer(2), Value::Integer(3)])]
         );
     }
 
@@ -22080,7 +20270,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![Value::Integer(3), Value::Integer(4)])]
+            vec![Value::array(vec![Value::Integer(3), Value::Integer(4)])]
         );
     }
 
@@ -22278,7 +20468,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::String("a".to_string()),
                 Value::String("b".to_string())
             ])]
@@ -22296,11 +20486,11 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("a".to_string()),
                     Value::String("b".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("b".to_string()),
                     Value::String("a".to_string())
                 ])
@@ -22390,13 +20580,13 @@ mod tests {
             .into_vec();
         assert_eq!(
             explode_values,
-            vec![Value::Array(vec![Value::Integer(65), Value::Integer(233)])]
+            vec![Value::array(vec![Value::Integer(65), Value::Integer(233)])]
         );
 
         let implode = parse("implode").expect("query should parse");
         let implode_values = evaluate(
             &implode,
-            &Value::Array(vec![Value::Integer(65), Value::Integer(233)]),
+            &Value::array(vec![Value::Integer(65), Value::Integer(233)]),
         )
         .expect("query should run")
         .into_vec();
@@ -22436,19 +20626,19 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Integer(1),
                     Value::Integer(1),
                     Value::Integer(1),
                     Value::Integer(1),
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::from_json(serde_json::json!(1.25)).expect("value should parse"),
                     Value::from_json(serde_json::json!(1.25)).expect("value should parse"),
                     Value::from_json(serde_json::json!(1.25)).expect("value should parse"),
                     Value::from_json(serde_json::json!(1.25)).expect("value should parse"),
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Integer(5),
                     Value::Integer(5),
                     Value::Integer(5),
@@ -22506,8 +20696,8 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![Value::Integer(1), Value::Integer(3)]),
-                Value::Array(vec![
+                Value::array(vec![Value::Integer(1), Value::Integer(3)]),
+                Value::array(vec![
                     Value::String("a".to_string()),
                     Value::String("b".to_string()),
                     Value::String("c".to_string())
@@ -22526,7 +20716,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values[0],
-            Value::Array(vec![
+            Value::array(vec![
                 Value::from_json(serde_json::json!({"key": "a", "value": 1}))
                     .expect("value should parse"),
                 Value::from_json(serde_json::json!({"key": "b", "value": 2}))
@@ -22792,7 +20982,7 @@ mod tests {
     #[test]
     fn evaluates_min_by_and_max_by_on_empty_arrays() {
         let query = parse("min_by(.score), max_by(.score)").expect("query should parse");
-        let input = Value::Array(Vec::new());
+        let input = Value::array(Vec::new());
         let values = evaluate(&query, &input)
             .expect("query should run")
             .into_vec();
@@ -23505,7 +21695,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::String("alice".to_string()),
                 Value::String("bob".to_string())
             ])]
@@ -23596,7 +21786,7 @@ mod tests {
         .into_vec();
         assert_eq!(
             array_values,
-            vec![Value::Bool(false), Value::Bool(true), Value::Bool(false)]
+            vec![Value::Bool(false), Value::Bool(true), Value::Bool(true)]
         );
     }
 
@@ -24105,7 +22295,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![Value::Null, Value::Integer(1)])]
+            vec![Value::array(vec![Value::Null, Value::Integer(1)])]
         );
     }
 
@@ -24127,7 +22317,7 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Integer(1),
                     Value::Null,
                     Value::Integer(2),
@@ -24135,7 +22325,7 @@ mod tests {
                     Value::Null,
                     Value::Null,
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Integer(4),
                     Value::Integer(5),
                     Value::Null,
@@ -24143,7 +22333,7 @@ mod tests {
                     Value::Integer(7),
                     Value::Null,
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::Null,
                     Value::Null,
                     Value::Null,
@@ -24189,7 +22379,7 @@ mod tests {
         let error = evaluate(&query, &input).expect_err("query should fail");
         assert!(error
             .to_string()
-            .contains("cannot index object with number"));
+            .contains("Cannot index object with number (0)"));
     }
 
     #[test]
@@ -24508,8 +22698,8 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(Vec::new()),
-                Value::Array(vec![Value::Integer(1)]),
+                Value::array(Vec::new()),
+                Value::array(vec![Value::Integer(1)]),
             ]
         );
     }
@@ -24986,7 +23176,7 @@ mod tests {
         let query = parse("setpath([[1]]; 1)").expect("query should parse");
 
         let array_error =
-            evaluate(&query, &Value::Array(Vec::new())).expect_err("query should fail");
+            evaluate(&query, &Value::array(Vec::new())).expect_err("query should fail");
         assert_eq!(
             array_error.to_string(),
             "query error: Cannot update field at array index of array"
@@ -25306,7 +23496,7 @@ mod tests {
             .contains("Out of bounds negative array index"));
 
         let nan_assign_query = parse(".[nan] = 9").expect("query should parse");
-        let nan_assign_error = evaluate(&nan_assign_query, &Value::Array(vec![Value::Integer(1)]))
+        let nan_assign_error = evaluate(&nan_assign_query, &Value::array(vec![Value::Integer(1)]))
             .expect_err("query should fail");
         assert!(nan_assign_error
             .to_string()
@@ -25881,35 +24071,35 @@ mod tests {
             ]
         );
 
-        let mut nested_unsorted = IndexMap::new();
+        let mut nested_unsorted = IndexMap::default();
         nested_unsorted.insert("d".to_string(), Value::Integer(4));
         nested_unsorted.insert("c".to_string(), Value::Integer(3));
-        let mut unsorted = IndexMap::new();
-        unsorted.insert("b".to_string(), Value::Object(nested_unsorted));
+        let mut unsorted = IndexMap::default();
+        unsorted.insert("b".to_string(), Value::object(nested_unsorted));
         unsorted.insert("a".to_string(), Value::Integer(1));
-        let input = Value::Object(unsorted);
+        let input = Value::object(unsorted);
 
         let query = parse("sort_keys, sort_keys(true)").expect("query should parse");
         let values = evaluate(&query, &input)
             .expect("query should run")
             .into_vec();
-        let mut shallow_nested = IndexMap::new();
+        let mut shallow_nested = IndexMap::default();
         shallow_nested.insert("d".to_string(), Value::Integer(4));
         shallow_nested.insert("c".to_string(), Value::Integer(3));
-        let mut shallow_sorted = IndexMap::new();
+        let mut shallow_sorted = IndexMap::default();
         shallow_sorted.insert("a".to_string(), Value::Integer(1));
-        shallow_sorted.insert("b".to_string(), Value::Object(shallow_nested));
-        let mut recursive_nested = IndexMap::new();
+        shallow_sorted.insert("b".to_string(), Value::object(shallow_nested));
+        let mut recursive_nested = IndexMap::default();
         recursive_nested.insert("c".to_string(), Value::Integer(3));
         recursive_nested.insert("d".to_string(), Value::Integer(4));
-        let mut recursive_sorted = IndexMap::new();
+        let mut recursive_sorted = IndexMap::default();
         recursive_sorted.insert("a".to_string(), Value::Integer(1));
-        recursive_sorted.insert("b".to_string(), Value::Object(recursive_nested));
+        recursive_sorted.insert("b".to_string(), Value::object(recursive_nested));
         assert_eq!(
             values,
             vec![
-                Value::Object(shallow_sorted),
-                Value::Object(recursive_sorted),
+                Value::object(shallow_sorted),
+                Value::object(recursive_sorted),
             ]
         );
     }
@@ -26047,7 +24237,7 @@ mod tests {
             .contains("merge_all expects an array"));
 
         let merge_all_empty_error =
-            evaluate(&merge_all_query, &Value::Array(Vec::new())).expect_err("query should fail");
+            evaluate(&merge_all_query, &Value::array(Vec::new())).expect_err("query should fail");
         assert!(merge_all_empty_error
             .to_string()
             .contains("merge_all expects a non-empty array"));
@@ -26200,15 +24390,32 @@ mod tests {
         assert!(error.to_string().contains("flatten depth must be a number"));
     }
 
+    /// jq keeps nan as a number; NaN != NaN, so tests compare a marker instead.
+    fn nan_as_marker(values: Vec<Value>) -> Vec<Value> {
+        values
+            .into_iter()
+            .map(|value| match value {
+                Value::Float(number) if number.is_nan() => nan_marker(),
+                other => other,
+            })
+            .collect()
+    }
+
+    fn nan_marker() -> Value {
+        Value::String("nan".to_string())
+    }
+
     #[test]
     fn evaluates_math_builtins() {
         let query = parse(
             "floor, ceil, round, fabs, sqrt, log, log2, log10, exp, exp2, sin, cos, tan, asin, acos, atan",
         )
         .expect("query should parse");
-        let float_values = evaluate(&query, &Value::Float(1.2))
-            .expect("query should run")
-            .into_vec();
+        let float_values = nan_as_marker(
+            evaluate(&query, &Value::Float(1.2))
+                .expect("query should run")
+                .into_vec(),
+        );
         assert_eq!(
             float_values,
             vec![
@@ -26225,15 +24432,17 @@ mod tests {
                 Value::Float(1.2_f64.sin()),
                 Value::Float(1.2_f64.cos()),
                 Value::Float(1.2_f64.tan()),
-                Value::Null,
-                Value::Null,
+                nan_marker(),
+                nan_marker(),
                 Value::Float(1.2_f64.atan()),
             ]
         );
 
-        let negative_values = evaluate(&query, &Value::Float(-1.2))
-            .expect("query should run")
-            .into_vec();
+        let negative_values = nan_as_marker(
+            evaluate(&query, &Value::Float(-1.2))
+                .expect("query should run")
+                .into_vec(),
+        );
         assert_eq!(
             negative_values,
             vec![
@@ -26241,17 +24450,17 @@ mod tests {
                 Value::Integer(-1),
                 Value::Integer(-1),
                 Value::Float(1.2),
-                Value::Null,
-                Value::Null,
-                Value::Null,
-                Value::Null,
+                nan_marker(),
+                nan_marker(),
+                nan_marker(),
+                nan_marker(),
                 Value::Float((-1.2_f64).exp()),
                 Value::Float((-1.2_f64).exp2()),
                 Value::Float((-1.2_f64).sin()),
                 Value::Float((-1.2_f64).cos()),
                 Value::Float((-1.2_f64).tan()),
-                Value::Null,
-                Value::Null,
+                nan_marker(),
+                nan_marker(),
                 Value::Float((-1.2_f64).atan()),
             ]
         );
@@ -26385,16 +24594,18 @@ mod tests {
     fn evaluates_pow_builtin() {
         let query =
             parse("pow(2; 3), pow(2; 0.5), pow(-1; 0.5), pow(0; -1)").expect("query should parse");
-        let values = evaluate(&query, &Value::Null)
-            .expect("query should run")
-            .into_vec();
+        let values = nan_as_marker(
+            evaluate(&query, &Value::Null)
+                .expect("query should run")
+                .into_vec(),
+        );
         assert_eq!(
             values,
             vec![
                 Value::Integer(8),
                 Value::Float(2_f64.sqrt()),
-                Value::Null,
-                Value::Float(f64::MAX),
+                nan_marker(),
+                Value::Float(f64::INFINITY),
             ]
         );
     }
@@ -26420,7 +24631,7 @@ mod tests {
         let values = evaluate(&query, &Value::Integer(2000))
             .expect("query should run")
             .into_vec();
-        assert_eq!(values, vec![Value::Integer(1024)]);
+        assert_eq!(values, vec![Value::Float(f64::INFINITY)]);
     }
 
     #[test]
@@ -26429,14 +24640,16 @@ mod tests {
         let zero_log = evaluate(&query, &Value::Integer(0))
             .expect("query should run")
             .into_vec();
-        assert_eq!(zero_log[0], Value::Float(-f64::MAX));
+        assert_eq!(zero_log[0], Value::Float(f64::NEG_INFINITY));
 
-        let out_of_domain = evaluate(&query, &Value::Integer(2))
-            .expect("query should run")
-            .into_vec();
+        let out_of_domain = nan_as_marker(
+            evaluate(&query, &Value::Integer(2))
+                .expect("query should run")
+                .into_vec(),
+        );
         assert_eq!(
             out_of_domain,
-            vec![Value::Float(2_f64.ln()), Value::Null, Value::Null]
+            vec![Value::Float(2_f64.ln()), nan_marker(), nan_marker()]
         );
     }
 
@@ -26610,23 +24823,24 @@ mod tests {
         let todate_error = evaluate(&todate_query, &Value::Null).expect_err("query should fail");
         assert!(todate_error
             .to_string()
-            .contains("todate is not defined for null"));
+            .contains("strftime/1 requires parsed datetime inputs"));
 
         let fromdate_query = parse("fromdate").expect("query should parse");
         let invalid_format_error = evaluate(&fromdate_query, &Value::String("x".to_string()))
             .expect_err("query should fail");
         assert!(invalid_format_error
             .to_string()
-            .contains("date \"x\" does not match format"));
+            .contains("date \"x\" is not a valid ISO 8601 datetime"));
 
-        let negative_time_error = evaluate(
+        let before_epoch = evaluate(
             &fromdate_query,
             &Value::String("1969-12-31T23:59:59Z".to_string()),
         )
-        .expect_err("query should fail");
-        assert!(negative_time_error
-            .to_string()
-            .contains("invalid gmtime representation"));
+        .expect("dates before 1970 should parse");
+        assert!(matches!(
+            before_epoch.into_vec().as_slice(),
+            [Value::Integer(-1)]
+        ));
 
         let to_datetime_query = parse("to_datetime").expect("query should parse");
         let invalid_format_error = evaluate(&to_datetime_query, &Value::String("x".to_string()))
@@ -26911,7 +25125,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(3),
                 Value::Integer(2),
                 Value::Integer(1)
@@ -26928,7 +25142,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(1),
                 Value::Integer(2),
                 Value::Integer(3)
@@ -27103,25 +25317,25 @@ mod tests {
         assert_eq!(
             values,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("ab".to_string()),
                     Value::String("cd".to_string()),
                     Value::String("   ef".to_string()),
                     Value::String(" gh".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("ab".to_string()),
                     Value::String("cd".to_string()),
                     Value::String("ef".to_string()),
                     Value::String("gh".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("ab".to_string()),
                     Value::String("cd".to_string()),
                     Value::String("ef".to_string()),
                     Value::String("gh".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("ab".to_string()),
                     Value::String("cd".to_string()),
                     Value::String("ef".to_string()),
@@ -27137,7 +25351,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::String(String::new()),
                 Value::String("a".to_string()),
                 Value::String(",".to_string()),
@@ -27244,11 +25458,11 @@ mod tests {
         assert_eq!(
             scanned,
             vec![
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("abc".to_string()),
                     Value::String("123".to_string())
                 ]),
-                Value::Array(vec![
+                Value::array(vec![
                     Value::String("def".to_string()),
                     Value::String("456".to_string())
                 ]),
@@ -27274,8 +25488,8 @@ mod tests {
             }))
             .expect("value should parse")
         );
-        assert_eq!(jq_style_values[1], Value::Array(Vec::new()));
-        assert_eq!(jq_style_values[2], Value::Array(vec![Value::Bool(false)]));
+        assert_eq!(jq_style_values[1], Value::array(Vec::new()));
+        assert_eq!(jq_style_values[2], Value::array(vec![Value::Bool(false)]));
         assert_eq!(jq_style_values[3], Value::String("ZfooZbarZ".to_string()));
 
         let lookahead_values = evaluate(
@@ -27590,11 +25804,11 @@ mod tests {
     #[test]
     fn evaluates_input_and_inputs_builtins() {
         let query = parse("input, inputs").expect("query should parse");
-        let context = EvaluationContext::from_remaining_inputs(vec![
-            Value::Integer(1),
-            Value::Integer(2),
-            Value::Integer(3),
-        ]);
+        let context = EvaluationContext::with_inputs(
+            [1, 2, 3]
+                .map(|value| Ok((Value::Integer(value), None)))
+                .into_iter(),
+        );
         let values = evaluate_with_context(&query, &Value::Null, &context)
             .expect("query should run")
             .into_vec();
@@ -27602,7 +25816,7 @@ mod tests {
             values,
             vec![Value::Integer(1), Value::Integer(2), Value::Integer(3)]
         );
-        assert_eq!(context.remaining_inputs_len(), 0);
+        assert!(matches!(context.pop_next_input(), Ok(None)));
     }
 
     #[test]
@@ -27622,12 +25836,13 @@ mod tests {
         .expect_err("query should fail");
         assert!(error.to_string().contains("test failed to compile regex"));
 
-        let error = evaluate(
+        let values = evaluate(
             &parse("capture(\"^(?<name>[a-z]+)$\")").expect("query should parse"),
             &Value::String("42".to_string()),
         )
-        .expect_err("query should fail");
-        assert!(error.to_string().contains("capture did not match input"));
+        .expect("non-matching capture should yield no output")
+        .into_vec();
+        assert!(values.is_empty());
 
         let error = evaluate(
             &parse("match(\"abc\"; \"z\")").expect("query should parse"),
@@ -27636,7 +25851,7 @@ mod tests {
         .expect_err("query should fail");
         assert!(error
             .to_string()
-            .contains("match does not support regex flag `z`"));
+            .contains("z is not a valid modifier string"));
 
         let error = evaluate(
             &parse("sub(\"abc\"; \"x\"; \"z\")").expect("query should parse"),
@@ -27645,7 +25860,7 @@ mod tests {
         .expect_err("query should fail");
         assert!(error
             .to_string()
-            .contains("sub does not support regex flag `z`"));
+            .contains("z is not a valid modifier string"));
     }
 
     #[test]
@@ -27717,7 +25932,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(1),
                 Value::Integer(2),
                 Value::Integer(3)
@@ -27735,7 +25950,7 @@ mod tests {
             .into_vec();
         assert_eq!(
             values,
-            vec![Value::Array(vec![
+            vec![Value::array(vec![
                 Value::Integer(1),
                 Value::Integer(2),
                 Value::Integer(3),
@@ -28020,5 +26235,25 @@ mod tests {
         let query = parse(".[999999999] = 0").expect("query should parse");
         let error = evaluate(&query, &Value::Null).expect_err("query should fail");
         assert!(error.to_string().contains("Array index too large"));
+    }
+
+    #[test]
+    fn in_place_updates_leave_shared_values_untouched() {
+        let query = parse(
+            "[1] as $a | {k: 1} as $o | \"x\" as $s \
+             | [reduce range(2) as $i ($a; . + [$i]), $a, \
+                reduce range(2) as $i ($o; . + {($i | tostring): $i}), $o, \
+                reduce range(2) as $i ($s; . + \"y\"), $s, \
+                ($a | .[2] = 5), $a]",
+        )
+        .expect("query should parse");
+        let values = evaluate(&query, &Value::Null)
+            .expect("query should run")
+            .into_vec();
+        let expected = Value::from_json(serde_json::json!([
+            [[1, 0, 1], [1], {"k": 1, "0": 0, "1": 1}, {"k": 1}, "xyy", "x", [1, null, 5], [1]]
+        ]))
+        .expect("value should parse");
+        assert_eq!(Value::array(values), expected);
     }
 }

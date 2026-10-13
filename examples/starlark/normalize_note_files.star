@@ -3,7 +3,10 @@ def annotate(path, text):
 
 
 def main(data):
-    return [
-        {"path": path, "bytes": aq.rewrite_text(path, annotate)}
-        for path in data["paths"]
-    ]
+    aq.mkdir(data["out_dir"], parents = True)
+    results = []
+    for path in data["paths"]:
+        target = data["out_dir"] + "/" + path.split("/")[-1]
+        aq.copy(path, target, overwrite = True)
+        results.append({"path": target, "bytes": aq.rewrite_text(target, annotate)})
+    return results

@@ -1,5 +1,6 @@
+use std::borrow::Cow;
 use std::str::FromStr;
-use std::thread;
+use std::sync::{Arc, OnceLock};
 
 use bigdecimal::BigDecimal;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -16,18 +17,31 @@ enum RelaxedJsonNumber {
     NegativeInfinity,
 }
 
+struct PreprocessedJson<'a> {
+    normalized: Cow<'a, str>,
+    replacements: IndexMap<String, RelaxedJsonNumber>,
+}
+
 const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_992;
 const MAX_JSON_PARSE_DEPTH: usize = 10_000;
+/// How a JSON input past `MAX_JSON_PARSE_DEPTH` is reported, as jq words it.
+pub(crate) const JSON_DEPTH_LIMIT_MESSAGE: &str = "Exceeds depth limit for parsing";
 pub(crate) const MAX_JSON_PRINT_DEPTH: usize = 10_000;
-const LARGE_JSON_STACK_SIZE: usize = 64 * 1024 * 1024;
-const LARGE_JSON_STACK_THRESHOLD: usize = 256;
 const JSON_SKIP_MARKER: &str = "<skipped: too deep>";
 
+/// An exact decimal number, shared between clones. Its `BigDecimal` form is
+/// only computed when arithmetic or comparisons need it.
 #[derive(Debug, Clone)]
-pub struct DecimalValue {
-    value: BigDecimal,
+pub struct DecimalValue(Arc<DecimalRepr>);
+
+#[derive(Debug)]
+struct DecimalRepr {
     rendered: String,
     semantics: DecimalSemantics,
+    /// The nearest double, which orders the same as the exact value whenever
+    /// two doubles differ.
+    lossy: f64,
+    value: OnceLock<BigDecimal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,16 +51,31 @@ enum DecimalSemantics {
 }
 
 impl DecimalValue {
+    fn new(rendered: String, semantics: DecimalSemantics, value: OnceLock<BigDecimal>) -> Self {
+        let lossy = match rendered.parse::<f64>() {
+            Ok(value) => value,
+            Err(_) if rendered.starts_with('-') => f64::NEG_INFINITY,
+            Err(_) => f64::INFINITY,
+        };
+        Self(Arc::new(DecimalRepr {
+            rendered,
+            semantics,
+            lossy,
+            value,
+        }))
+    }
+
     pub fn parse(raw: &str) -> Result<Self, AqError> {
         let rendered = canonicalize_decimal_literal(raw)?;
-        let value = BigDecimal::from_str(&rendered).map_err(|error| {
-            AqError::message(format!("invalid decimal literal `{raw}`: {error}"))
-        })?;
-        Ok(Self {
-            value,
-            rendered,
-            semantics: DecimalSemantics::Exact,
-        })
+        // Plain digit strings always convert; only exponent forms can be out of range.
+        let value = OnceLock::new();
+        if rendered.contains('E') {
+            let parsed = BigDecimal::from_str(&rendered).map_err(|error| {
+                AqError::message(format!("invalid decimal literal `{raw}`: {error}"))
+            })?;
+            let _ = value.set(parsed);
+        }
+        Ok(Self::new(rendered, DecimalSemantics::Exact, value))
     }
 
     pub fn from_lossy_f64(raw: f64) -> Result<Self, AqError> {
@@ -55,76 +84,93 @@ impl DecimalValue {
         } else {
             raw.to_string()
         };
-        let value = BigDecimal::from_str(&rendered).map_err(|error| {
-            AqError::message(format!(
-                "invalid lossy decimal literal `{rendered}`: {error}"
-            ))
-        })?;
-        Ok(Self {
-            value,
-            rendered,
-            semantics: DecimalSemantics::LossyFloat,
-        })
+        // Finite floats render as plain digit strings, which always convert.
+        let value = OnceLock::new();
+        if !raw.is_finite() {
+            let parsed = BigDecimal::from_str(&rendered).map_err(|error| {
+                AqError::message(format!(
+                    "invalid lossy decimal literal `{rendered}`: {error}"
+                ))
+            })?;
+            let _ = value.set(parsed);
+        }
+        Ok(Self::new(rendered, DecimalSemantics::LossyFloat, value))
     }
 
     pub fn rendered(&self) -> &str {
-        &self.rendered
+        &self.0.rendered
     }
 
     pub fn as_bigdecimal(&self) -> &BigDecimal {
-        &self.value
+        self.0
+            .value
+            .get_or_init(|| BigDecimal::from_str(&self.0.rendered).unwrap_or_default())
     }
 
     pub fn is_lossy_float(&self) -> bool {
-        self.semantics == DecimalSemantics::LossyFloat
+        self.0.semantics == DecimalSemantics::LossyFloat
     }
 
     pub fn is_integer(&self) -> bool {
-        !self.rendered.contains('.') && !self.rendered.contains('E')
+        !self.rendered().contains('.') && !self.rendered().contains('E')
     }
 
     pub fn as_i64_exact(&self) -> Option<i64> {
         if self.is_integer() {
-            self.rendered.parse::<i64>().ok()
+            self.rendered().parse::<i64>().ok()
         } else {
             None
         }
     }
 
     pub fn to_f64_lossy(&self) -> f64 {
-        match self.rendered.parse::<f64>() {
-            Ok(value) => value,
-            Err(_) if self.rendered.starts_with('-') => f64::NEG_INFINITY,
-            Err(_) => f64::INFINITY,
+        self.0.lossy
+    }
+
+    /// Exact ordering against another decimal. Rounding to the nearest double
+    /// is monotonic, so differing doubles already decide the order.
+    pub fn cmp_exact(&self, other: &DecimalValue) -> std::cmp::Ordering {
+        match self.to_f64_lossy().partial_cmp(&other.to_f64_lossy()) {
+            Some(std::cmp::Ordering::Equal) | None => {
+                self.as_bigdecimal().cmp(other.as_bigdecimal())
+            }
+            Some(ordering) => ordering,
         }
+    }
+
+    /// Exact ordering against an integer, using the same shortcut as `cmp_exact`.
+    pub fn cmp_exact_integer(&self, other: i64) -> std::cmp::Ordering {
+        match self.to_f64_lossy().partial_cmp(&(other as f64)) {
+            Some(std::cmp::Ordering::Equal) | None => {
+                self.as_bigdecimal().cmp(&BigDecimal::from(other))
+            }
+            Some(ordering) => ordering,
+        }
+    }
+
+    /// The same number with its sign replaced by `negative`.
+    fn with_sign(&self, negative: bool) -> Self {
+        let digits = self.rendered().strip_prefix('-').unwrap_or(self.rendered());
+        let rendered = if negative {
+            format!("-{digits}")
+        } else {
+            digits.to_string()
+        };
+        Self::new(rendered, self.0.semantics, OnceLock::new())
     }
 
     pub fn negated(&self) -> Self {
-        if self.rendered == "0" {
-            return self.clone();
+        // jq negates as `0 - x`: a zero keeps its digits but never turns negative.
+        let mantissa = self.rendered().split('E').next().unwrap_or_default();
+        if !mantissa.bytes().any(|byte| matches!(byte, b'1'..=b'9')) {
+            return self.with_sign(false);
         }
-        if let Some(rendered) = self.rendered.strip_prefix('-') {
-            Self {
-                value: -self.value.clone(),
-                rendered: rendered.to_string(),
-                semantics: self.semantics,
-            }
-        } else {
-            Self {
-                value: -self.value.clone(),
-                rendered: format!("-{}", self.rendered),
-                semantics: self.semantics,
-            }
-        }
+        self.with_sign(!self.rendered().starts_with('-'))
     }
 
     pub fn abs(&self) -> Self {
-        if let Some(rendered) = self.rendered.strip_prefix('-') {
-            Self {
-                value: self.value.clone().abs(),
-                rendered: rendered.to_string(),
-                semantics: self.semantics,
-            }
+        if self.rendered().starts_with('-') {
+            self.with_sign(false)
         } else {
             self.clone()
         }
@@ -160,11 +206,12 @@ fn canonicalize_decimal_literal(raw: &str) -> Result<String, AqError> {
 
     let digits = format!("{whole}{fractional}");
     let Some(first_nonzero) = digits.find(|value| value != '0') else {
+        let sign = if negative { "-" } else { "" };
         let scale = fractional.len() as i64 - exponent;
         if scale > 0 {
-            return Ok(format!("0.{}", "0".repeat(scale as usize)));
+            return Ok(format!("{sign}0.{}", "0".repeat(scale as usize)));
         }
-        return Ok("0".to_string());
+        return Ok(format!("{sign}0"));
     };
     let significant = &digits[first_nonzero..];
     let decimal_exponent = exponent + whole.len() as i64 - first_nonzero as i64 - 1;
@@ -222,9 +269,80 @@ fn render_scientific_decimal(significant: &str, decimal_exponent: i64) -> String
     rendered
 }
 
-fn render_finite_float(value: f64) -> String {
-    serde_json::to_string(&serde_json::json!(value)).unwrap_or_else(|_| value.to_string())
+/// Renders a float the way jq 1.8 prints it: NaN as `null` and infinities as the largest
+/// finite doubles.
+pub(crate) fn render_json_float(value: f64) -> String {
+    if value.is_nan() {
+        "null".to_string()
+    } else if value.is_infinite() {
+        let sign = if value.is_sign_negative() { "-" } else { "" };
+        format!("{sign}1.7976931348623157e+308")
+    } else if value == 0.0 && value.is_sign_negative() {
+        "-0".to_string()
+    } else if let Some(integer) = integral_float(value) {
+        integer.to_string()
+    } else {
+        let mut buffer = [0u8; 32];
+        let written = write_finite_float(value, &mut buffer);
+        String::from_utf8_lossy(&buffer[..written]).into_owned()
+    }
 }
+
+/// `text` as a JSON string, escaped the way jq escapes it.
+pub(crate) fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    push_json_string(&mut out, text);
+    out
+}
+
+/// Appends `text` as a JSON string. Like serde_json, it escapes quotes,
+/// backslashes, and control characters; like jq, it also escapes DEL.
+pub(crate) fn push_json_string(out: &mut String, text: &str) {
+    out.push('"');
+    let mut start = 0;
+    for (index, byte) in text.bytes().enumerate() {
+        let escape = match byte {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            0x00..=0x1f | 0x7f => "",
+            _ => continue,
+        };
+        out.push_str(&text[start..index]);
+        if escape.is_empty() {
+            out.push_str(&format!("\\u{byte:04x}"));
+        } else {
+            out.push_str(escape);
+        }
+        start = index + 1;
+    }
+    out.push_str(&text[start..]);
+    out.push('"');
+}
+
+/// An integral double that jq prints as a plain integer (`25`, not `25.0`).
+/// Negative zero and magnitudes jq prints in exponent form are left alone.
+pub(crate) fn integral_float(value: f64) -> Option<i64> {
+    (value.fract() == 0.0 && value.abs() < 1e17 && !(value == 0.0 && value.is_sign_negative()))
+        .then_some(value as i64)
+}
+
+/// Writes a finite double the way serde_json's output does and returns the
+/// number of bytes written; 32 bytes always suffice.
+fn write_finite_float(value: f64, buffer: &mut [u8; 32]) -> usize {
+    use serde_json::ser::Formatter;
+    let mut cursor = &mut buffer[..];
+    match serde_json::ser::CompactFormatter.write_f64(&mut cursor, value) {
+        Ok(()) => 32 - cursor.len(),
+        Err(_) => 0,
+    }
+}
+
+const TOML_LOCAL_DATETIME_TAG: &str = "aq:toml-local-datetime";
 
 #[derive(Debug, Clone)]
 pub enum Value {
@@ -234,11 +352,14 @@ pub enum Value {
     Decimal(DecimalValue),
     Float(f64),
     String(String),
-    Array(Vec<Value>),
-    Object(IndexMap<String, Value>),
-    #[expect(
-        dead_code,
-        reason = "binary IR support is intentionally kept internal for now"
+    Array(Arc<ValueVec>),
+    Object(Arc<ValueMap>),
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "binary IR support is intentionally kept internal for now"
+        )
     )]
     Bytes(Vec<u8>),
     DateTime(DateTime<Utc>),
@@ -247,6 +368,95 @@ pub enum Value {
         tag: String,
         value: Box<Value>,
     },
+}
+
+/// Array storage shared between `Value` clones; mutation goes through `Arc::make_mut`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ValueVec(Vec<Value>);
+
+/// Object fields in insertion order. foldhash is several times faster than the
+/// default SipHash on short keys like field names.
+pub type ObjectMap = IndexMap<String, Value, foldhash::fast::RandomState>;
+
+/// Object storage shared between `Value` clones; mutation goes through `Arc::make_mut`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ValueMap(ObjectMap);
+
+impl ValueVec {
+    pub fn into_vec(mut self) -> Vec<Value> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl ValueMap {
+    pub fn into_map(mut self) -> ObjectMap {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl std::ops::Deref for ValueVec {
+    type Target = Vec<Value>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ValueVec {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl std::ops::Deref for ValueMap {
+    type Target = ObjectMap;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ValueMap {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ValueVec {
+    fn drop(&mut self) {
+        if self.0.iter().any(Value::owns_deep_storage) {
+            drop_iteratively(std::mem::take(&mut self.0));
+        }
+    }
+}
+
+impl Drop for ValueMap {
+    fn drop(&mut self) {
+        if self.0.values().any(Value::owns_deep_storage) {
+            drop_iteratively(std::mem::take(&mut self.0).into_values().collect());
+        }
+    }
+}
+
+/// Frees nested containers from an explicit stack so dropping arbitrarily deep
+/// values never recurses more than two levels on the native stack.
+fn drop_iteratively(mut pending: Vec<Value>) {
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::Array(values) => {
+                if let Some(values) = Arc::into_inner(values) {
+                    pending.extend(values.into_vec());
+                }
+            }
+            Value::Object(fields) => {
+                if let Some(fields) = Arc::into_inner(fields) {
+                    pending.extend(fields.into_map().into_values());
+                }
+            }
+            Value::Tagged { value, .. } => pending.push(*value),
+            _ => {}
+        }
+    }
 }
 
 impl PartialEq for Value {
@@ -286,7 +496,7 @@ impl PartialEq for Value {
 }
 
 fn decimal_equals_float(decimal: &DecimalValue, float: f64) -> bool {
-    float.is_finite() && decimal.to_f64_lossy() == float
+    decimal.to_f64_lossy() == float
 }
 
 fn integer_equals_float(integer: i64, float: f64) -> bool {
@@ -303,11 +513,11 @@ fn integer_equals_float(integer: i64, float: f64) -> bool {
 }
 
 fn decimal_exact_equals(left: &DecimalValue, right: &DecimalValue) -> bool {
-    left.as_bigdecimal().cmp(right.as_bigdecimal()) == std::cmp::Ordering::Equal
+    left.cmp_exact(right) == std::cmp::Ordering::Equal
 }
 
 fn integer_equals_decimal(integer: i64, decimal: &DecimalValue) -> bool {
-    BigDecimal::from(integer).cmp(decimal.as_bigdecimal()) == std::cmp::Ordering::Equal
+    decimal.cmp_exact_integer(integer) == std::cmp::Ordering::Equal
 }
 
 pub fn parse_json_str(input: &str) -> Result<Value, String> {
@@ -317,85 +527,174 @@ pub fn parse_json_str(input: &str) -> Result<Value, String> {
     if let Some(message) = relaxed_json_string_literal_error(input) {
         return Err(message);
     }
+    // `[[[...]]]` is built without recursing. Other input is usually plain
+    // JSON; the rewriting pass (for `NaN`/`Infinity` and positioned errors)
+    // only runs when it fails to parse.
+    match singleton_empty_array_chain_text_depth(input) {
+        Some(depth) if depth < MAX_JSON_PARSE_DEPTH => {
+            return Ok(build_singleton_empty_array_chain(depth));
+        }
+        Some(_) => {}
+        None => {
+            if let Ok(value) = parse_plain_json(input) {
+                return Ok(value);
+            }
+        }
+    }
 
-    let max_depth = json_parse_max_depth(input)?;
-    if let Some(depth) = singleton_empty_array_chain_text_depth(input) {
-        debug_assert_eq!(max_depth, depth.saturating_add(1));
-        return Ok(build_singleton_empty_array_chain(depth));
-    }
-    let (normalized, replacements) = normalize_relaxed_json_numbers(input);
-    if max_depth > LARGE_JSON_STACK_THRESHOLD {
-        return parse_json_str_on_large_stack(normalized, replacements);
-    }
-    let value = serde_json::from_str::<serde_json::Value>(&normalized)
-        .map_err(|error| error.to_string())?;
-    value_from_json_relaxed(value, &replacements)
+    let PreprocessedJson {
+        normalized,
+        replacements,
+    } = preprocess_json_input(input)?;
+    // `preprocess_json_input` already capped the depth, so serde's own
+    // 128-level limit would only reject valid input.
+    let mut deserializer = serde_json::Deserializer::from_str(&normalized);
+    deserializer.disable_recursion_limit();
+    let JsonInput(mut value) =
+        JsonInput::deserialize(&mut deserializer).map_err(json_error_message)?;
+    deserializer.end().map_err(json_error_message)?;
+    restore_relaxed_numbers(&mut value, &replacements);
+    Ok(value)
 }
 
-fn json_parse_max_depth(input: &str) -> Result<usize, String> {
-    let mut depth = 0usize;
-    let mut max_depth = 0usize;
-    let mut line = 1usize;
-    let mut column = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-
-    for ch in input.chars() {
-        if ch == '\n' {
-            line += 1;
-            column = 0;
-        } else {
-            column += 1;
-        }
-
-        if in_string {
-            if escaped {
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-
-        match ch {
-            '"' => in_string = true,
-            '[' | '{' => {
-                if depth >= MAX_JSON_PARSE_DEPTH {
-                    return Err(format!(
-                        "Exceeds depth limit for parsing at line {line}, column {column}"
-                    ));
-                }
-                depth += 1;
-                max_depth = max_depth.max(depth);
-            }
-            ']' | '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-    }
-
-    Ok(max_depth)
+fn parse_plain_json(input: &str) -> Result<Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    deserializer.disable_recursion_limit();
+    let JsonInput(value) = JsonInput::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
 }
 
-fn parse_json_str_on_large_stack(
-    normalized: String,
+/// Parses a whitespace-separated stream of JSON values, like jq's input reader.
+pub fn parse_json_documents(input: &str) -> Result<Vec<Value>, String> {
+    let single_error = match parse_json_str(input) {
+        Ok(value) => return Ok(vec![value]),
+        Err(error) => error,
+    };
+    let PreprocessedJson {
+        normalized,
+        replacements,
+    } = preprocess_json_input(input)?;
+    let mut values = Vec::new();
+    let mut deserializer = serde_json::Deserializer::from_str(&normalized);
+    deserializer.disable_recursion_limit();
+    for value in deserializer.into_iter::<JsonInput>() {
+        match value {
+            Ok(JsonInput(mut value)) => {
+                restore_relaxed_numbers(&mut value, &replacements);
+                values.push(value);
+            }
+            Err(_) if values.is_empty() => return Err(single_error),
+            Err(error) => return Err(json_error_message(error)),
+        }
+    }
+    Ok(values)
+}
+
+/// Reads a whitespace-separated stream of JSON values one value at a time, so
+/// each value can be used before the rest of the input is parsed. Nesting
+/// recurses on the caller's stack, up to the 10,000-level parse limit.
+pub struct JsonDocumentReader {
+    text: String,
+    /// The input as given, kept only when `text` had literals rewritten.
+    original: Option<String>,
     replacements: IndexMap<String, RelaxedJsonNumber>,
-) -> Result<Value, String> {
-    thread::Builder::new()
-        .stack_size(LARGE_JSON_STACK_SIZE)
-        .spawn(move || {
-            let mut deserializer = serde_json::Deserializer::from_str(&normalized);
-            deserializer.disable_recursion_limit();
-            let value = serde_json::Value::deserialize(&mut deserializer)
-                .map_err(|error| error.to_string())?;
-            value_from_json_relaxed(value, &replacements)
-        })
-        .map_err(|error| format!("failed to spawn JSON parser worker: {error}"))?
-        .join()
-        .map_err(|_| "JSON parser worker panicked".to_string())?
+    offset: usize,
+}
+
+impl JsonDocumentReader {
+    pub fn new(text: String) -> Self {
+        Self {
+            text,
+            original: None,
+            replacements: IndexMap::default(),
+            offset: 0,
+        }
+    }
+
+    /// Rewrites `NaN`/`Infinity` literals, which only matters once plain
+    /// parsing has failed. Returns whether anything was rewritten. Values
+    /// before `offset` parsed as plain JSON, so the rewrite leaves them alone.
+    fn rewrite_relaxed_numbers(&mut self) -> bool {
+        if self.original.is_some() {
+            return false;
+        }
+        let Ok(PreprocessedJson {
+            normalized: Cow::Owned(normalized),
+            replacements,
+        }) = preprocess_json_input(&self.text)
+        else {
+            return false;
+        };
+        self.original = Some(std::mem::replace(&mut self.text, normalized));
+        self.replacements = replacements;
+        true
+    }
+
+    /// Parses the next value, returning it with the length of its source text.
+    pub fn next_value(&mut self) -> Option<Result<(Value, usize), String>> {
+        let mut deserializer = serde_json::Deserializer::from_str(&self.text[self.offset..]);
+        deserializer.disable_recursion_limit();
+        let mut values = deserializer.into_iter::<JsonInput>();
+        let parsed = values.next()?;
+        let consumed = values.byte_offset();
+        match parsed {
+            Ok(JsonInput(mut value)) => {
+                self.advance(consumed);
+                restore_relaxed_numbers(&mut value, &self.replacements);
+                Some(Ok((value, consumed)))
+            }
+            Err(_) if self.rewrite_relaxed_numbers() => self.next_value(),
+            Err(error) => {
+                let message = self.error_message(error);
+                self.offset = self.text.len();
+                Some(Err(message))
+            }
+        }
+    }
+
+    /// Returns the input this reader was built from.
+    pub fn into_text(self) -> String {
+        self.original.unwrap_or(self.text)
+    }
+
+    fn advance(&mut self, consumed: usize) {
+        self.offset += consumed;
+        if self.text[self.offset..].trim_start().is_empty() {
+            // Nothing left to parse; free the text before the value is used.
+            self.text = String::new();
+            self.original = None;
+            self.offset = 0;
+        }
+    }
+
+    /// Reports syntax errors relative to the whole input rather than the
+    /// slice the failing value was parsed from.
+    fn error_message(&self, error: serde_json::Error) -> String {
+        if error.is_data() && error.to_string().starts_with(JSON_DEPTH_LIMIT_ERROR) {
+            if let Err(message) = preprocess_json_input(&self.text) {
+                return message;
+            }
+        }
+        let (line, column) = (error.line(), error.column());
+        if error.is_data() || line == 0 {
+            return json_error_message(error);
+        }
+        // Where the failing value's slice starts, counted only on error.
+        let consumed = &self.text[..self.offset];
+        let start_line = 1 + consumed.bytes().filter(|byte| *byte == b'\n').count();
+        let start_column = consumed.len() - consumed.rfind('\n').map_or(0, |index| index + 1);
+        let rendered = error.to_string();
+        let message = rendered
+            .strip_suffix(&format!(" at line {line} column {column}"))
+            .unwrap_or(&rendered);
+        let (line, column) = if line == 1 {
+            (start_line, start_column + column)
+        } else {
+            (start_line + line - 1, column)
+        };
+        format!("{message} at line {line} column {column}")
+    }
 }
 
 fn singleton_empty_array_chain_text_depth(input: &str) -> Option<usize> {
@@ -424,9 +723,9 @@ fn singleton_empty_array_chain_text_depth(input: &str) -> Option<usize> {
 }
 
 fn build_singleton_empty_array_chain(depth: usize) -> Value {
-    let mut value = Value::Array(Vec::new());
+    let mut value = Value::array(Vec::new());
     for _ in 0..depth {
-        value = Value::Array(vec![value]);
+        value = Value::array(vec![value]);
     }
     value
 }
@@ -461,131 +760,433 @@ fn relaxed_json_string_literal_error(input: &str) -> Option<String> {
     ))
 }
 
-fn normalize_relaxed_json_numbers(input: &str) -> (String, IndexMap<String, RelaxedJsonNumber>) {
-    let chars: Vec<char> = input.chars().collect();
-    let mut out = String::with_capacity(input.len());
-    let mut replacements = IndexMap::new();
+/// Bytes outside strings that `preprocess_json_input` acts on: quotes,
+/// brackets, the first bytes of `NaN`/`Infinity` literals, and the RS (0x1e)
+/// that separates RFC 7464 JSON text sequences (jq's `--seq`).
+const PREPASS_BYTES: [bool; 256] = {
+    let mut table = [false; 256];
+    let bytes = *b"\"[]{}-IiNn\x1e";
+    let mut index = 0;
+    while index < bytes.len() {
+        table[bytes[index] as usize] = true;
+        index += 1;
+    }
+    table
+};
+
+fn preprocess_json_input(input: &str) -> Result<PreprocessedJson<'_>, String> {
+    let bytes = input.as_bytes();
+    let mut out: Option<String> = None;
+    let mut replacements = IndexMap::default();
+    let mut depth = 0usize;
     let mut index = 0usize;
+    let mut copy_from = 0usize;
     let mut in_string = false;
     let mut escaped = false;
     let mut counter = 0usize;
 
-    while index < chars.len() {
-        let ch = chars[index];
+    while index < bytes.len() {
         if in_string {
-            out.push(ch);
             if escaped {
                 escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_string = false;
+                index += 1;
+                continue;
             }
-            index += 1;
+            // Jump to the next quote or backslash; nothing else in a string matters.
+            match bytes[index..]
+                .iter()
+                .position(|byte| matches!(byte, b'"' | b'\\'))
+            {
+                Some(offset) => {
+                    index += offset;
+                    if bytes[index] == b'\\' {
+                        escaped = true;
+                    } else {
+                        in_string = false;
+                    }
+                    index += 1;
+                }
+                None => index = bytes.len(),
+            }
+            continue;
+        }
+        let ch = bytes[index];
+        if !PREPASS_BYTES[usize::from(ch)] {
+            index += bytes[index..]
+                .iter()
+                .position(|byte| PREPASS_BYTES[usize::from(*byte)])
+                .unwrap_or(bytes.len() - index);
             continue;
         }
 
-        if ch == '"' {
-            in_string = true;
-            out.push(ch);
-            index += 1;
-            continue;
+        match ch {
+            b'"' => {
+                in_string = true;
+                index += 1;
+                continue;
+            }
+            b'[' | b'{' => {
+                if depth >= MAX_JSON_PARSE_DEPTH {
+                    let prefix = &input[..=index];
+                    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+                    let column = prefix
+                        .rsplit('\n')
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .count();
+                    return Err(format!(
+                        "{JSON_DEPTH_LIMIT_MESSAGE} at line {line}, column {column}"
+                    ));
+                }
+                depth += 1;
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            0x1e => {
+                let normalized = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                normalized.push_str(&input[copy_from..index]);
+                normalized.push(' ');
+                index += 1;
+                copy_from = index;
+                continue;
+            }
+            _ => {}
         }
 
-        if let Some((token_len, replacement)) = relaxed_json_number_at(&chars, index) {
+        if let Some((token_len, replacement)) = relaxed_json_number_at(bytes, index) {
+            let normalized = out.get_or_insert_with(|| String::with_capacity(input.len()));
+            normalized.push_str(&input[copy_from..index]);
             let placeholder = format!("__AQ_RELAXED_JSON_NONFINITE_{counter}__");
             counter = counter.saturating_add(1);
             replacements.insert(placeholder.clone(), replacement);
-            out.push('"');
-            out.push_str(&placeholder);
-            out.push('"');
+            normalized.push('"');
+            normalized.push_str(&placeholder);
+            normalized.push('"');
             index += token_len;
+            copy_from = index;
             continue;
         }
 
-        out.push(ch);
         index += 1;
     }
 
-    (out, replacements)
+    match out {
+        Some(mut out) => {
+            out.push_str(&input[copy_from..]);
+            Ok(PreprocessedJson {
+                normalized: Cow::Owned(out),
+                replacements,
+            })
+        }
+        None => Ok(PreprocessedJson {
+            normalized: Cow::Borrowed(input),
+            replacements,
+        }),
+    }
 }
 
-fn relaxed_json_number_at(chars: &[char], start: usize) -> Option<(usize, RelaxedJsonNumber)> {
-    const TOKENS: [(&str, RelaxedJsonNumber); 8] = [
-        ("-Infinity", RelaxedJsonNumber::NegativeInfinity),
-        ("-infinity", RelaxedJsonNumber::NegativeInfinity),
-        ("Infinity", RelaxedJsonNumber::PositiveInfinity),
-        ("infinity", RelaxedJsonNumber::PositiveInfinity),
-        ("-NaN", RelaxedJsonNumber::Nan),
-        ("-nan", RelaxedJsonNumber::Nan),
-        ("NaN", RelaxedJsonNumber::Nan),
-        ("nan", RelaxedJsonNumber::Nan),
+fn relaxed_json_number_at(bytes: &[u8], start: usize) -> Option<(usize, RelaxedJsonNumber)> {
+    const TOKENS: [(&[u8], RelaxedJsonNumber); 8] = [
+        (b"-Infinity", RelaxedJsonNumber::NegativeInfinity),
+        (b"-infinity", RelaxedJsonNumber::NegativeInfinity),
+        (b"Infinity", RelaxedJsonNumber::PositiveInfinity),
+        (b"infinity", RelaxedJsonNumber::PositiveInfinity),
+        (b"-NaN", RelaxedJsonNumber::Nan),
+        (b"-nan", RelaxedJsonNumber::Nan),
+        (b"NaN", RelaxedJsonNumber::Nan),
+        (b"nan", RelaxedJsonNumber::Nan),
     ];
 
+    if !matches!(bytes.get(start), Some(b'-' | b'I' | b'i' | b'N' | b'n')) {
+        return None;
+    }
     for (token, replacement) in TOKENS {
-        if matches_relaxed_json_token(chars, start, token) {
-            return Some((token.chars().count(), replacement));
+        if matches_relaxed_json_token(bytes, start, token) {
+            return Some((token.len(), replacement));
         }
     }
     None
 }
 
-fn matches_relaxed_json_token(chars: &[char], start: usize, token: &str) -> bool {
-    let token_chars: Vec<char> = token.chars().collect();
-    let end = start.saturating_add(token_chars.len());
-    if end > chars.len() {
+fn matches_relaxed_json_token(bytes: &[u8], start: usize, token: &[u8]) -> bool {
+    let end = start.saturating_add(token.len());
+    if end > bytes.len() {
         return false;
     }
-    if chars[start..end] != token_chars[..] {
+    if bytes[start..end] != token[..] {
         return false;
     }
     matches!(
-        chars.get(end),
-        None | Some(' ')
-            | Some('\n')
-            | Some('\r')
-            | Some('\t')
-            | Some(',')
-            | Some(']')
-            | Some('}')
-            | Some(':')
+        bytes.get(end),
+        None | Some(b' ')
+            | Some(b'\n')
+            | Some(b'\r')
+            | Some(b'\t')
+            | Some(b',')
+            | Some(b']')
+            | Some(b'}')
+            | Some(b':')
     )
 }
 
-fn value_from_json_relaxed(
-    value: serde_json::Value,
-    replacements: &IndexMap<String, RelaxedJsonNumber>,
-) -> Result<Value, String> {
-    Ok(match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(value) => Value::Bool(value),
-        serde_json::Value::Number(value) => {
-            Value::from_json(serde_json::Value::Number(value)).map_err(|error| error.to_string())?
+/// A JSON document deserialized straight into a `Value`, keeping
+/// arbitrary-precision numbers exact.
+struct JsonInput(Value);
+
+/// The map key serde_json's `arbitrary_precision` feature uses to hand a
+/// number's source text to a visitor.
+const SERDE_JSON_NUMBER_TOKEN: &str = "$serde_json::private::Number";
+
+impl<'de> Deserialize<'de> for JsonInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer
+            .deserialize_any(JsonValueVisitor { depth: 0 })
+            .map(JsonInput)
+    }
+}
+
+/// Builds a `Value`, failing past `MAX_JSON_PARSE_DEPTH` levels of nesting.
+#[derive(Clone, Copy)]
+struct JsonValueVisitor {
+    depth: usize,
+}
+
+/// The error a `JsonValueVisitor` raises at the depth limit. Callers re-run
+/// `preprocess_json_input`, which reports the limit with its position.
+const JSON_DEPTH_LIMIT_ERROR: &str = "aq: JSON nesting exceeds the depth limit";
+
+impl JsonValueVisitor {
+    fn nested<E: serde::de::Error>(self) -> Result<Self, E> {
+        if self.depth >= MAX_JSON_PARSE_DEPTH {
+            return Err(E::custom(JSON_DEPTH_LIMIT_ERROR));
         }
-        serde_json::Value::String(value) => match replacements.get(&value) {
-            Some(RelaxedJsonNumber::Nan) => Value::Float(f64::NAN),
-            Some(RelaxedJsonNumber::PositiveInfinity) => Value::Float(f64::MAX),
-            Some(RelaxedJsonNumber::NegativeInfinity) => Value::Float(-f64::MAX),
-            None => Value::String(value),
-        },
-        serde_json::Value::Array(values) => {
-            let mut out = Vec::with_capacity(values.len());
-            for value in values {
-                out.push(value_from_json_relaxed(value, replacements)?);
+        Ok(Self {
+            depth: self.depth + 1,
+        })
+    }
+}
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonValueVisitor {
+    type Value = Value;
+
+    fn deserialize<D: serde::Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for JsonValueVisitor {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value")
+    }
+
+    fn visit_unit<E>(self) -> Result<Value, E> {
+        Ok(Value::Null)
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Value, E> {
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Value, E> {
+        // serde_json reports non-negative integers through `visit_u64`, so a
+        // zero arriving here was written `-0`, whose sign jq keeps.
+        Ok(if value == 0 {
+            Value::Float(-0.0)
+        } else {
+            Value::Integer(value)
+        })
+    }
+
+    fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<Value, E> {
+        match i64::try_from(value) {
+            Ok(value) => Ok(Value::Integer(value)),
+            Err(_) => DecimalValue::parse(&value.to_string())
+                .map(Value::Decimal)
+                .map_err(E::custom),
+        }
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Value, E> {
+        Ok(Value::String(value.to_owned()))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Value, E> {
+        Ok(Value::String(value))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
+        let mut values = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        let nested = self.nested()?;
+        while let Some(value) = seq.next_element_seed(nested)? {
+            values.push(value);
+        }
+        Ok(Value::array(values))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Value, A::Error> {
+        let first_key = match map.next_key_seed(JsonKeySeed)? {
+            None => return Ok(Value::object(IndexMap::default())),
+            Some(JsonKey::Number) => {
+                let raw = map.next_value::<String>()?;
+                return json_number_value(raw).map_err(serde::de::Error::custom);
             }
-            Value::Array(out)
+            Some(JsonKey::Field(key)) => key,
+        };
+        // serde_json gives no size hint, so collect first and build the map at
+        // its final size instead of rehashing as it grows.
+        let mut entries = Vec::with_capacity(8);
+        let nested = self.nested()?;
+        entries.push((first_key, map.next_value_seed(nested)?));
+        while let Some(key) = map.next_key::<String>()? {
+            entries.push((key, map.next_value_seed(nested)?));
         }
-        serde_json::Value::Object(values) => {
-            let mut out = IndexMap::with_capacity(values.len());
-            for (key, value) in values {
-                out.insert(key, value_from_json_relaxed(value, replacements)?);
+        Ok(Value::object(entries.into_iter().collect()))
+    }
+}
+
+/// A map key, or serde_json's marker for an arbitrary-precision number,
+/// recognized without allocating the marker.
+enum JsonKey {
+    Number,
+    Field(String),
+}
+
+struct JsonKeySeed;
+
+impl<'de> serde::de::DeserializeSeed<'de> for JsonKeySeed {
+    type Value = JsonKey;
+
+    fn deserialize<D: serde::Deserializer<'de>>(
+        self,
+        deserializer: D,
+    ) -> Result<JsonKey, D::Error> {
+        deserializer.deserialize_str(self)
+    }
+}
+
+impl<'de> serde::de::Visitor<'de> for JsonKeySeed {
+    type Value = JsonKey;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an object key")
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<JsonKey, E> {
+        Ok(if value == SERDE_JSON_NUMBER_TOKEN {
+            JsonKey::Number
+        } else {
+            JsonKey::Field(value.to_owned())
+        })
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<JsonKey, E> {
+        Ok(if value == SERDE_JSON_NUMBER_TOKEN {
+            JsonKey::Number
+        } else {
+            JsonKey::Field(value)
+        })
+    }
+}
+
+/// A number serde_json could not fit in an `i64`/`u64`. Non-integral plain
+/// decimals whose double prints back as the same text become a `Float`, which
+/// behaves identically without keeping the text. Everything else, including
+/// `1.0`, keeps its exact text.
+fn json_number_value(raw: String) -> Result<Value, AqError> {
+    if let Ok(integer) = raw.parse::<i64>() {
+        return Ok(Value::Integer(integer));
+    }
+    if !raw.contains(['e', 'E']) {
+        if let Ok(float) = raw.parse::<f64>() {
+            if float.is_finite() && float.fract() != 0.0 && float_renders_as(float, &raw) {
+                return Ok(Value::Float(float));
             }
-            Value::Object(out)
         }
-    })
+    }
+    Ok(Value::Decimal(DecimalValue::parse(&raw)?))
+}
+
+/// Whether JSON output prints `value` as exactly `text`.
+fn float_renders_as(value: f64, text: &str) -> bool {
+    let mut buffer = [0u8; 32];
+    let written = write_finite_float(value, &mut buffer);
+    &buffer[..written] == text.as_bytes()
+}
+
+/// Renders a JSON parse error; errors raised while building values carry no
+/// source position, matching how they read before values were built inline.
+fn json_error_message(error: serde_json::Error) -> String {
+    let rendered = error.to_string();
+    if error.is_data() {
+        let position = format!(" at line {} column {}", error.line(), error.column());
+        if let Some(message) = rendered.strip_suffix(&position) {
+            return message.to_string();
+        }
+    }
+    rendered
+}
+
+/// Turns the placeholder strings `preprocess_json_input` substituted for
+/// `NaN`/`Infinity` literals back into numbers.
+fn restore_relaxed_numbers(value: &mut Value, replacements: &IndexMap<String, RelaxedJsonNumber>) {
+    if replacements.is_empty() {
+        return;
+    }
+    let mut pending = vec![value];
+    while let Some(value) = pending.pop() {
+        match value {
+            Value::String(text) => {
+                if let Some(replacement) = replacements.get(text.as_str()) {
+                    *value = match replacement {
+                        RelaxedJsonNumber::Nan => Value::Float(f64::NAN),
+                        RelaxedJsonNumber::PositiveInfinity => Value::Float(f64::MAX),
+                        RelaxedJsonNumber::NegativeInfinity => Value::Float(-f64::MAX),
+                    };
+                }
+            }
+            Value::Array(values) => pending.extend(Arc::make_mut(values).iter_mut()),
+            Value::Object(fields) => pending.extend(Arc::make_mut(fields).values_mut()),
+            _ => {}
+        }
+    }
 }
 
 impl Value {
+    /// Whether dropping this value would free a container.
+    fn owns_storage(&self) -> bool {
+        match self {
+            Value::Array(values) => Arc::strong_count(values) == 1 && !values.is_empty(),
+            Value::Object(fields) => Arc::strong_count(fields) == 1 && !fields.is_empty(),
+            Value::Tagged { .. } => true,
+            _ => false,
+        }
+    }
+
+    /// Whether dropping this value would free a container that itself frees
+    /// containers, i.e. whether a recursive drop could go deeper than two levels.
+    fn owns_deep_storage(&self) -> bool {
+        match self {
+            Value::Array(values) => {
+                Arc::strong_count(values) == 1 && values.iter().any(Value::owns_storage)
+            }
+            Value::Object(fields) => {
+                Arc::strong_count(fields) == 1 && fields.values().any(Value::owns_storage)
+            }
+            Value::Tagged { .. } => true,
+            _ => false,
+        }
+    }
+
+    pub fn array(values: Vec<Value>) -> Self {
+        Value::Array(Arc::new(ValueVec(values)))
+    }
+
+    pub fn object(fields: ObjectMap) -> Self {
+        Value::Object(Arc::new(ValueMap(fields)))
+    }
+
     pub fn yaml_tag(&self) -> Option<&str> {
         match self {
             Value::Tagged { tag, .. } => Some(tag.as_str()),
@@ -629,8 +1230,8 @@ impl Value {
 
         match (self, right) {
             (Value::Object(left_fields), Value::Object(right_fields)) => {
-                let mut merged = left_fields.clone();
-                for (key, right_value) in right_fields {
+                let mut merged = IndexMap::clone(left_fields);
+                for (key, right_value) in right_fields.iter() {
                     let merged_value = if deep {
                         match merged.get(key) {
                             Some(left_value) => left_value.merged_with(right_value, true),
@@ -641,7 +1242,7 @@ impl Value {
                     };
                     merged.insert(key.clone(), merged_value);
                 }
-                Value::Object(merged)
+                Value::object(merged)
             }
             _ => right.clone(),
         }
@@ -654,8 +1255,8 @@ impl Value {
 
         match self {
             Value::Object(fields) => {
-                let mut out = IndexMap::with_capacity(fields.len());
-                for (key, field_value) in fields {
+                let mut out = IndexMap::with_capacity_and_hasher(fields.len(), Default::default());
+                for (key, field_value) in fields.iter() {
                     let field_value = if recursive {
                         field_value.drop_nulls(true)
                     } else {
@@ -665,11 +1266,11 @@ impl Value {
                         out.insert(key.clone(), field_value);
                     }
                 }
-                Value::Object(out)
+                Value::object(out)
             }
             Value::Array(values) => {
                 let mut out = Vec::with_capacity(values.len());
-                for value in values {
+                for value in values.iter() {
                     let value = if recursive {
                         value.drop_nulls(true)
                     } else {
@@ -679,7 +1280,7 @@ impl Value {
                         out.push(value);
                     }
                 }
-                Value::Array(out)
+                Value::array(out)
             }
             _ => self.clone(),
         }
@@ -694,7 +1295,8 @@ impl Value {
             Value::Object(fields) => {
                 let mut pairs = fields.iter().collect::<Vec<_>>();
                 pairs.sort_by_key(|(key, _)| *key);
-                let mut sorted = IndexMap::with_capacity(pairs.len());
+                let mut sorted =
+                    IndexMap::with_capacity_and_hasher(pairs.len(), Default::default());
                 for (key, value) in pairs {
                     let value = if recursive {
                         value.sort_object_keys(true)
@@ -703,9 +1305,9 @@ impl Value {
                     };
                     sorted.insert(key.clone(), value);
                 }
-                Value::Object(sorted)
+                Value::object(sorted)
             }
-            Value::Array(values) if recursive => Value::Array(
+            Value::Array(values) if recursive => Value::array(
                 values
                     .iter()
                     .map(|value| value.sort_object_keys(true))
@@ -733,13 +1335,8 @@ impl Value {
             Value::Bool(value) => Some(Ok(if *value { "true" } else { "false" }.to_string())),
             Value::Integer(value) => Some(Ok(value.to_string())),
             Value::Decimal(value) => Some(Ok(value.rendered().to_string())),
-            Value::Float(value) if value.is_finite() => Some(Ok(render_finite_float(*value))),
-            Value::Float(value) => Some(serde_json::to_string(&serde_json::json!(value)).map_err(
-                |error| AqError::message(format!("failed to render JSON float: {error}")),
-            )),
-            Value::String(value) => Some(serde_json::to_string(value).map_err(|error| {
-                AqError::message(format!("failed to render JSON string: {error}"))
-            })),
+            Value::Float(value) => Some(Ok(render_json_float(*value))),
+            Value::String(value) => Some(Ok(json_string(value))),
             Value::DateTime(_) | Value::Date(_) => {
                 let rendered = match self.rendered_string() {
                     Some(rendered) => rendered,
@@ -749,12 +1346,10 @@ impl Value {
                         )));
                     }
                 };
-                Some(serde_json::to_string(&rendered).map_err(|error| {
-                    AqError::message(format!("failed to render JSON date value: {error}"))
-                }))
+                Some(Ok(json_string(&rendered)))
             }
             Value::Bytes(_) | Value::Array(_) | Value::Object(_) => None,
-            Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+            Value::Tagged { value, .. } => value.scalar_json_text(),
         }
     }
 
@@ -765,55 +1360,7 @@ impl Value {
         if let Some(depth) = Self::singleton_empty_array_chain_depth(self) {
             return Ok(Self::render_singleton_empty_array_chain(depth, 0));
         }
-        if self.nesting_depth_exceeds(LARGE_JSON_STACK_THRESHOLD) {
-            return thread::scope(|scope| {
-                thread::Builder::new()
-                    .stack_size(LARGE_JSON_STACK_SIZE)
-                    .spawn_scoped(scope, || Self::render_json_text(self, 0))
-                    .map_err(|error| {
-                        AqError::message(format!("failed to spawn JSON renderer worker: {error}"))
-                    })?
-                    .join()
-                    .map_err(|_| AqError::message("JSON renderer worker panicked"))?
-            });
-        }
         Self::render_json_text(self, 0)
-    }
-
-    pub(crate) fn nesting_depth_exceeds(&self, limit: usize) -> bool {
-        Self::json_print_exceeds_indent(self, limit)
-    }
-
-    pub(crate) fn json_text_contains_skip_marker_fast_path(&self) -> Option<bool> {
-        if Self::json_text_might_contain_substring(self, JSON_SKIP_MARKER) {
-            return None;
-        }
-        Some(self.nesting_depth_exceeds(MAX_JSON_PRINT_DEPTH))
-    }
-
-    fn json_print_exceeds_indent(value: &Value, limit: usize) -> bool {
-        let mut stack = vec![(value, 0usize)];
-
-        while let Some((value, indent)) = stack.pop() {
-            if indent > limit {
-                return true;
-            }
-            match value.untagged() {
-                Value::Array(values) => {
-                    for value in values.iter().rev() {
-                        stack.push((value, indent + 1));
-                    }
-                }
-                Value::Object(values) => {
-                    for value in values.values().rev() {
-                        stack.push((value, indent + 1));
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        false
     }
 
     fn render_json_text(value: &Value, indent: usize) -> Result<String, AqError> {
@@ -856,17 +1403,8 @@ impl Value {
             Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
             Value::Integer(value) => out.push_str(&value.to_string()),
             Value::Decimal(value) => out.push_str(value.rendered()),
-            Value::Float(value) if value.is_finite() => out.push_str(&render_finite_float(*value)),
-            Value::Float(value) => {
-                out.push_str(&serde_json::to_string(&serde_json::json!(value)).map_err(
-                    |error| AqError::message(format!("failed to render JSON float: {error}")),
-                )?)
-            }
-            Value::String(value) => {
-                out.push_str(&serde_json::to_string(value).map_err(|error| {
-                    AqError::message(format!("failed to render JSON string: {error}"))
-                })?)
-            }
+            Value::Float(value) => out.push_str(&render_json_float(*value)),
+            Value::String(value) => push_json_string(out, value),
             Value::Array(values) => {
                 if Self::append_singleton_array_chain_json_text(value, indent, out)? {
                     return Ok(());
@@ -886,9 +1424,7 @@ impl Value {
                     if index > 0 {
                         out.push(',');
                     }
-                    out.push_str(&serde_json::to_string(key).map_err(|error| {
-                        AqError::message(format!("failed to render JSON object key: {error}"))
-                    })?);
+                    push_json_string(out, key);
                     out.push(':');
                     Self::append_json_text(value, indent + 1, out)?;
                 }
@@ -909,7 +1445,7 @@ impl Value {
                     })?,
                 );
             }
-            Value::Tagged { .. } => unreachable!("untagged values should not be tagged"),
+            Value::Tagged { value, .. } => Self::append_json_text(value, indent, out)?,
         }
 
         Ok(())
@@ -959,32 +1495,6 @@ impl Value {
         Ok(true)
     }
 
-    fn json_text_might_contain_substring(value: &Value, needle: &str) -> bool {
-        let mut stack = vec![value];
-        while let Some(current) = stack.pop() {
-            match current {
-                Value::Tagged { value, .. } => stack.push(value),
-                Value::String(text) if text.contains(needle) => return true,
-                Value::String(_) => {}
-                Value::Object(values) => {
-                    if values.keys().any(|key| key.contains(needle)) {
-                        return true;
-                    }
-                    for value in values.values() {
-                        stack.push(value);
-                    }
-                }
-                Value::Array(values) => {
-                    for value in values {
-                        stack.push(value);
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
     fn singleton_empty_array_chain_depth(value: &Value) -> Option<usize> {
         let mut depth = 0usize;
         let mut current = value;
@@ -1006,19 +1516,10 @@ impl Value {
             serde_json::Value::Null => Value::Null,
             serde_json::Value::Bool(value) => Value::Bool(value),
             serde_json::Value::Number(value) => {
-                let rendered = value.to_string();
-                if rendered_requires_exact_decimal(&rendered) {
-                    Value::Decimal(DecimalValue::parse(&rendered)?)
-                } else if let Some(value) = value.as_i64() {
-                    Value::Integer(value)
-                } else if let Some(value) = value.as_u64() {
-                    if let Ok(value) = i64::try_from(value) {
-                        Value::Integer(value)
-                    } else {
-                        Value::Decimal(DecimalValue::parse(&rendered)?)
-                    }
+                if let Some(integer) = value.as_i64() {
+                    Value::Integer(integer)
                 } else {
-                    Value::Decimal(DecimalValue::parse(&rendered)?)
+                    Value::Decimal(DecimalValue::parse(&value.to_string())?)
                 }
             }
             serde_json::Value::String(value) => Value::String(value),
@@ -1027,14 +1528,14 @@ impl Value {
                 for value in values {
                     out.push(Value::from_json(value)?);
                 }
-                Value::Array(out)
+                Value::array(out)
             }
             serde_json::Value::Object(values) => {
-                let mut out = IndexMap::with_capacity(values.len());
+                let mut out = IndexMap::with_capacity_and_hasher(values.len(), Default::default());
                 for (key, value) in values {
                     out.insert(key, Value::from_json(value)?);
                 }
-                Value::Object(out)
+                Value::object(out)
             }
         })
     }
@@ -1059,7 +1560,9 @@ impl Value {
             serde_yaml_ng::Value::Bool(value) => Value::Bool(value),
             serde_yaml_ng::Value::Number(value) => {
                 let rendered = value.to_string();
-                if rendered_requires_exact_decimal(&rendered) {
+                if let Some(float) = value.as_f64().filter(|float| !float.is_finite()) {
+                    Value::Float(float)
+                } else if rendered_requires_exact_decimal(&rendered) {
                     Value::Decimal(DecimalValue::parse(&rendered)?)
                 } else if let Some(value) = value.as_i64() {
                     Value::Integer(value)
@@ -1079,22 +1582,14 @@ impl Value {
                 for value in values {
                     out.push(Value::from_yaml(value)?);
                 }
-                Value::Array(out)
+                Value::array(out)
             }
             serde_yaml_ng::Value::Mapping(values) => {
-                let mut out = IndexMap::with_capacity(values.len());
+                let mut out = IndexMap::with_capacity_and_hasher(values.len(), Default::default());
                 for (key, value) in values {
-                    let key = match key {
-                        serde_yaml_ng::Value::String(key) => key,
-                        _ => {
-                            return Err(AqError::message(
-                                "YAML mappings with non-string keys are not supported yet",
-                            ));
-                        }
-                    };
-                    out.insert(key, Value::from_yaml(value)?);
+                    out.insert(yaml_key_string(key)?, Value::from_yaml(value)?);
                 }
-                Value::Object(out)
+                Value::object(out)
             }
             serde_yaml_ng::Value::Tagged(tagged) => Value::Tagged {
                 tag: tagged.tag.to_string(),
@@ -1107,7 +1602,15 @@ impl Value {
         Ok(match value {
             toml::Value::String(value) => Value::String(value),
             toml::Value::Integer(value) => Value::Integer(value),
-            toml::Value::Float(value) => Value::Decimal(DecimalValue::parse(&value.to_string())?),
+            toml::Value::Float(value) if value.is_finite() => {
+                // Keep the float's own text so `1.0` stays `1.0`.
+                let mut buffer = [0u8; 32];
+                let written = write_finite_float(value, &mut buffer);
+                Value::Decimal(DecimalValue::parse(&String::from_utf8_lossy(
+                    &buffer[..written],
+                ))?)
+            }
+            toml::Value::Float(value) => Value::Float(value),
             toml::Value::Boolean(value) => Value::Bool(value),
             toml::Value::Datetime(value) => Value::from_toml_datetime(value)?,
             toml::Value::Array(values) => {
@@ -1115,14 +1618,14 @@ impl Value {
                 for value in values {
                     out.push(Value::from_toml(value)?);
                 }
-                Value::Array(out)
+                Value::array(out)
             }
             toml::Value::Table(values) => {
-                let mut out = IndexMap::with_capacity(values.len());
+                let mut out = IndexMap::with_capacity_and_hasher(values.len(), Default::default());
                 for (key, value) in values {
                     out.insert(key, Value::from_toml(value)?);
                 }
-                Value::Object(out)
+                Value::object(out)
             }
         })
     }
@@ -1132,37 +1635,34 @@ impl Value {
             Value::Null => serde_json::Value::Null,
             Value::Bool(value) => serde_json::Value::Bool(*value),
             Value::Integer(value) => serde_json::Value::Number((*value).into()),
-            Value::Decimal(value) => {
-                serde_json::Value::Number(value.rendered().parse::<serde_json::Number>().map_err(
-                    |error| {
-                        AqError::message(format!(
-                            "failed to render arbitrary-precision JSON number `{}`: {error}",
-                            value.rendered()
-                        ))
-                    },
-                )?)
+            // Parsing "-0" as a `Number` would drop the sign.
+            Value::Float(value) if *value == 0.0 && value.is_sign_negative() => {
+                serde_json::Value::Number(serde_json::Number::from_string_unchecked("-0".into()))
             }
-            Value::Float(value) if value.is_finite() => serde_json::Value::Number(
-                render_finite_float(*value)
+            // The rendered text is already a valid JSON number; parsing it
+            // would lowercase `1E-7` and turn `-0` into `0`.
+            Value::Decimal(value) => serde_json::Value::Number(
+                serde_json::Number::from_string_unchecked(value.rendered().to_string()),
+            ),
+            Value::Float(value) if value.is_nan() => serde_json::Value::Null,
+            Value::Float(value) => serde_json::Value::Number(
+                render_json_float(*value)
                     .parse::<serde_json::Number>()
                     .map_err(|error| {
-                        AqError::message(format!(
-                            "failed to render finite JSON float `{value}`: {error}"
-                        ))
+                        AqError::message(format!("failed to render JSON float `{value}`: {error}"))
                     })?,
             ),
-            Value::Float(value) => serde_json::json!(value),
             Value::String(value) => serde_json::Value::String(value.clone()),
             Value::Array(values) => {
                 let mut out = Vec::with_capacity(values.len());
-                for value in values {
+                for value in values.iter() {
                     out.push(value.to_json()?);
                 }
                 serde_json::Value::Array(out)
             }
             Value::Object(values) => {
                 let mut out = serde_json::Map::with_capacity(values.len());
-                for (key, value) in values {
+                for (key, value) in values.iter() {
                     out.insert(key.clone(), value.to_json()?);
                 }
                 serde_json::Value::Object(out)
@@ -1208,14 +1708,14 @@ impl Value {
             Value::String(value) => toml::Value::String(value.clone()),
             Value::Array(values) => {
                 let mut out = Vec::with_capacity(values.len());
-                for value in values {
+                for value in values.iter() {
                     out.push(value.to_toml()?);
                 }
                 toml::Value::Array(out)
             }
             Value::Object(values) => {
                 let mut out = toml::map::Map::new();
-                for (key, value) in values {
+                for (key, value) in values.iter() {
                     out.insert(key.clone(), value.to_toml()?);
                 }
                 toml::Value::Table(out)
@@ -1235,6 +1735,15 @@ impl Value {
                     ))
                 })?;
                 toml::Value::Datetime(datetime)
+            }
+            Value::Tagged { tag, value } if tag == TOML_LOCAL_DATETIME_TAG => {
+                match value
+                    .rendered_string()
+                    .map(|raw| raw.parse::<toml::value::Datetime>())
+                {
+                    Some(Ok(datetime)) => toml::Value::Datetime(datetime),
+                    _ => value.to_toml()?,
+                }
             }
             Value::Tagged { value, .. } => value.to_toml()?,
         })
@@ -1264,7 +1773,7 @@ impl Value {
                 }
             }
             Value::Float(value) if value.is_finite() => {
-                let rendered = render_finite_float(*value);
+                let rendered = render_json_float(*value);
                 let parsed = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&rendered).map_err(
                     |error| {
                         AqError::UnsupportedOutputFormat(format!(
@@ -1292,7 +1801,7 @@ impl Value {
             }
             Value::Object(values) => {
                 let mut out = serde_yaml_ng::Mapping::new();
-                for (key, value) in values {
+                for (key, value) in values.iter() {
                     out.insert(serde_yaml_ng::Value::String(key.clone()), value.to_yaml()?);
                 }
                 serde_yaml_ng::Value::Mapping(out)
@@ -1307,6 +1816,7 @@ impl Value {
                 self.rendered_string()
                     .ok_or_else(|| AqError::message("failed to render string-like value"))?,
             ),
+            Value::Tagged { tag, value } if tag == TOML_LOCAL_DATETIME_TAG => value.to_yaml()?,
             Value::Tagged { tag, value } => {
                 serde_yaml_ng::Value::Tagged(Box::new(YamlTaggedValue {
                     tag: YamlTag::new(tag.clone()),
@@ -1331,9 +1841,24 @@ impl Value {
             return Ok(Value::DateTime(datetime));
         }
 
-        Err(AqError::message(format!(
-            "unsupported TOML datetime literal `{raw}`: local times and offset-free datetimes are not supported yet"
-        )))
+        Ok(Value::Tagged {
+            tag: TOML_LOCAL_DATETIME_TAG.to_string(),
+            value: Box::new(Value::String(raw)),
+        })
+    }
+}
+
+/// Stringifies scalar YAML mapping keys the way yq does when converting to JSON.
+fn yaml_key_string(key: serde_yaml_ng::Value) -> Result<String, AqError> {
+    match key {
+        serde_yaml_ng::Value::String(key) => Ok(key),
+        serde_yaml_ng::Value::Null => Ok("null".to_string()),
+        serde_yaml_ng::Value::Bool(key) => Ok(key.to_string()),
+        serde_yaml_ng::Value::Number(key) => Ok(key.to_string()),
+        serde_yaml_ng::Value::Tagged(tagged) => yaml_key_string(tagged.value),
+        serde_yaml_ng::Value::Sequence(_) | serde_yaml_ng::Value::Mapping(_) => Err(
+            AqError::message("YAML mappings with sequence or mapping keys are not supported"),
+        ),
     }
 }
 
@@ -1389,7 +1914,11 @@ pub(crate) fn parse_common_datetime_string(raw: &str) -> Option<DateTime<Utc>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::value::{parse_json_str, Value, MAX_JSON_PARSE_DEPTH, MAX_JSON_PRINT_DEPTH};
+    use std::borrow::Cow;
+
+    use crate::value::{
+        parse_json_str, preprocess_json_input, Value, MAX_JSON_PARSE_DEPTH, MAX_JSON_PRINT_DEPTH,
+    };
 
     fn nested_json_array(depth: usize) -> String {
         let mut out = String::with_capacity(depth * 2);
@@ -1403,9 +1932,9 @@ mod tests {
     }
 
     fn nested_empty_array(depth: usize) -> Value {
-        let mut value = Value::Array(Vec::new());
+        let mut value = Value::array(Vec::new());
         for _ in 0..depth {
-            value = Value::Array(vec![value]);
+            value = Value::array(vec![value]);
         }
         value
     }
@@ -1417,6 +1946,23 @@ mod tests {
         let error = parse_json_str(&nested_json_array(MAX_JSON_PARSE_DEPTH + 1))
             .expect_err("parsing should reject values beyond jq's depth limit");
         assert!(error.contains("Exceeds depth limit for parsing"));
+    }
+
+    #[test]
+    fn reports_json_depth_position_after_unicode_and_newline() {
+        // Parsing recurses up to the depth limit, so run on a stack the size
+        // of the CLI's worker thread.
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024 * 1024)
+            .spawn(|| {
+                let input = format!("\n{{\"🦀\":{}}}", "[".repeat(MAX_JSON_PARSE_DEPTH));
+                parse_json_str(&input).expect_err("JSON exceeds the parse depth limit")
+            })
+            .expect("thread should spawn");
+        assert_eq!(
+            handle.join().expect("parser thread should finish"),
+            "Exceeds depth limit for parsing at line 2, column 10005"
+        );
     }
 
     #[test]
@@ -1447,6 +1993,35 @@ mod tests {
     }
 
     #[test]
+    fn parses_relaxed_numbers_around_unicode_and_escaped_strings() {
+        let plain = r#"{"café":"banana","nested":[1,true]}"#;
+        let processed = preprocess_json_input(plain).expect("normal JSON should preprocess");
+        let normalized = processed.normalized;
+        let replacements = processed.replacements;
+        assert!(matches!(normalized, Cow::Borrowed(_)));
+        assert!(replacements.is_empty());
+
+        let parsed = parse_json_str(
+            r#"{"café":"nan","quoted":"escaped \"Infinity\"","values":[nan,-Infinity],"tail":"🦀"}"#,
+        )
+        .expect("relaxed json should parse");
+        let Value::Object(fields) = parsed else {
+            panic!("expected object");
+        };
+        assert_eq!(fields["café"], Value::String("nan".to_string()));
+        assert_eq!(
+            fields["quoted"],
+            Value::String("escaped \"Infinity\"".to_string())
+        );
+        assert_eq!(fields["tail"], Value::String("🦀".to_string()));
+        let Value::Array(values) = &fields["values"] else {
+            panic!("expected values array");
+        };
+        assert!(matches!(values[0], Value::Float(value) if value.is_nan()));
+        assert_eq!(values[1], Value::Float(-f64::MAX));
+    }
+
+    #[test]
     fn preserves_exact_decimal_rendering_from_json_input() {
         let rendered = parse_json_str("[1, 1.000, 1.0, 100e-2]")
             .expect("json should parse")
@@ -1456,9 +2031,44 @@ mod tests {
     }
 
     #[test]
+    fn parses_integer_boundaries_and_decimal_literals() {
+        let parsed = parse_json_str("[9223372036854775807,9223372036854775808,1.0,1e0]")
+            .expect("json should parse");
+        let Value::Array(values) = parsed else {
+            panic!("expected array");
+        };
+        assert!(matches!(values[0], Value::Integer(i64::MAX)));
+        assert!(matches!(values[1], Value::Decimal(_)));
+        assert!(matches!(values[2], Value::Decimal(_)));
+        assert!(matches!(values[3], Value::Decimal(_)));
+    }
+
+    #[test]
     fn compares_exact_decimals_by_numeric_value() {
         let integer = parse_json_str("10").expect("json should parse");
         let decimal = parse_json_str("10.0").expect("json should parse");
         assert_eq!(integer, decimal);
+    }
+
+    #[test]
+    fn drops_deeply_nested_values_without_recursing() {
+        let handle = std::thread::Builder::new()
+            .stack_size(256 * 1024)
+            .spawn(|| {
+                let mut value = Value::Null;
+                for index in 0..1_000_000 {
+                    value = if index % 2 == 0 {
+                        Value::array(vec![value, Value::Integer(index)])
+                    } else {
+                        Value::object(crate::value::ObjectMap::from_iter([(
+                            "a".to_string(),
+                            value,
+                        )]))
+                    };
+                }
+                drop(value);
+            })
+            .expect("thread should spawn");
+        assert!(handle.join().is_ok());
     }
 }

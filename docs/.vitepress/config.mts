@@ -75,6 +75,7 @@ export default defineConfig({
     },
     nav: [
       { text: "Guide", link: "/" },
+      { text: "CLI", link: "/cli" },
       { text: "Performance", link: "/performance" },
       { text: "jq Compatibility", link: "/jq-compatibility" },
       { text: "Starlark", link: "/starlark" },
@@ -84,6 +85,7 @@ export default defineConfig({
         text: "Overview",
         items: [
           { text: "Introduction", link: "/" },
+          { text: "CLI Reference", link: "/cli" },
           { text: "Performance", link: "/performance" },
           { text: "jq Compatibility", link: "/jq-compatibility" },
           { text: "Starlark", link: "/starlark" },

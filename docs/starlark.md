@@ -22,6 +22,7 @@ aq -n --starlark '1 + 2'
 - `data` is the incoming `aq` value for the current document.
 - `aq` is the helper namespace.
 - `log(value)` writes one Starlark value to stderr and returns `None`.
+- Integers of any size map to Starlark `int` and back exactly, so `12345678901234567890` and `1 << 70` keep every digit. Non-integer numbers become Starlark `float`; `float("inf")` and `float("nan")` stay non-finite floats instead of turning into `null`.
 - Standard Starlark builtins like `dir`, `len`, `type`, comprehensions, and `load(...)` are available through the embedded engine.
 - If you do not pass `-n`, Starlark mode follows normal `aq` input rules:
   - no file arguments means read stdin
@@ -87,7 +88,7 @@ Useful REPL commands:
 - `:aq [PREFIX]`
   Prints the available `aq.*` helper names, optionally filtered by a prefix like `slug` or `sha`.
 - `:load PATH`
-  Evaluates another Starlark file inside the current session, relative to the current base directory unless `PATH` is absolute.
+  Evaluates another Starlark file inside the current session, relative to the current base directory unless `PATH` is absolute. Requires `--starlark-filesystem` or `--starlark-unsafe`, like `load(...)`.
 - `:format`
   Prints the current REPL output format.
 - `:format FORMAT`
@@ -178,7 +179,7 @@ For input-aware inspection, the useful top-level anchors are:
 
 Starlark is restricted by default. These capabilities are opt-in:
 
-- `--starlark-filesystem` enables path helpers, `aq.read*`, `aq.write*`, and local `load(...)`
+- `--starlark-filesystem` enables path helpers, `aq.read*`, `aq.write*`, local `load(...)`, and the REPL `:load` command. This is unrestricted filesystem access, see the warning under Filesystem and File I/O Helpers
 - `--starlark-environment` enables `aq.env(...)`
 - `--starlark-time` enables `aq.timestamp()`, `aq.now()`, and `aq.today()`
 - `--starlark-unsafe` enables all of the above
@@ -212,12 +213,12 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 ### Type Conventions
 
 | Term | Meaning |
-| ------------------------ | ---------------------------------------------------------------------------------- | ---------------------- |
+| --- | --- |
 | `value` | Any aq-compatible structured value. |
 | `values` | `list[value]`. |
 | `text` | UTF-8 string. |
 | `format` | One of `json`, `jsonl`, `toml`, `yaml`, `csv`, `tsv`, or output-only `table`. |
-| `path` | `list[string                                                                       | int]` path components. |
+| `path` | `list[string \| int]` path components. |
 | `paths` | `list[path]`. |
 | `date` | Typed Starlark date value. |
 | `datetime` | Typed Starlark datetime value. |
@@ -276,11 +277,11 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 ### Text, Regex, URL, Hashing, and Release Helpers
 
 | Helper | Inputs | Returns | Notes |
-| ------------------------------------------------------- | ---------------------------- | -------------- | ----------------------------------------------------------------- | ------------------------------------------------------------- |
+| --- | --- | --- | --- |
 | `aq.regex_is_match(pattern, text)` | `string`, `string` | `bool` | Built on Rust `regex`. |
-| `aq.regex_find(pattern, text)` | `string`, `string` | `string        | None` | First match only. |
+| `aq.regex_find(pattern, text)` | `string`, `string` | `string \| None` | First match only. |
 | `aq.regex_find_all(pattern, text)` | `string`, `string` | `list[string]` | Every match in order. |
-| `aq.regex_capture(pattern, text)` | `string`, `string` | `dict          | None` | Returns `{match, groups, named}` for the first capture match. |
+| `aq.regex_capture(pattern, text)` | `string`, `string` | `dict \| None` | Returns `{match, groups, named}` for the first capture match. |
 | `aq.regex_capture_all(pattern, text)` | `string`, `string` | `list[dict]` | Capture metadata for every match. |
 | `aq.regex_split(pattern, text)` | `string`, `string` | `list[string]` | Splits text by regex pattern. |
 | `aq.regex_replace(pattern, replacement, text)` | `string`, `string`, `string` | `string` | First replacement only. |
@@ -309,10 +310,16 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 
 ### Filesystem and File I/O Helpers
 
-These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-file` mode, relative `aq.read*` paths and `load("...")` resolve against the script file directory. Inline `--starlark` mode resolves them against the current working directory.
+These require `--starlark-filesystem` or `--starlark-unsafe`.
+
+::: warning
+`--starlark-filesystem` grants unrestricted filesystem access with the permissions of the `aq` process. There is no sandbox or path jail: absolute paths and `..` work for reads, writes, renames, and recursive `aq.remove(...)`. Only enable it for scripts you trust.
+:::
+
+In `--starlark-file` mode, relative `aq.read*` paths and `load("...")` resolve against the script file directory. Inline `--starlark` mode resolves them against the current working directory.
 
 | Helper | Inputs | Returns | Notes |
-| ----------------------------------------------------------------------- | -------------------------------------------- | -------------- | ------------------------------------------------------------------------------------- | ---------------------------- |
+| --- | --- | --- | --- |
 | `aq.base_dir()` | none | `string` | Current base directory for relative filesystem operations. |
 | `aq.resolve_path(path)` | `string` | `string` | Lexically resolves against the current base directory. |
 | `aq.relative_path(path, start = ".")` | `string`, `string` | `string` | Lexical relative path helper. |
@@ -325,7 +332,7 @@ These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-fil
 | `aq.mkdir(path, parents = False)` | `string`, `bool` | `string` | Creates a directory and returns the resolved path. |
 | `aq.read_text(path)` | `string` | `string` | Reads UTF-8 text. |
 | `aq.read_text_glob(pattern)` | `string` | `list[dict]` | Returns `[{path, text}]`. |
-| `aq.rewrite_text(path, function)` | `string`, callback | `int` | In-place text rewrite. Callback receives `(path, text)` and returns replacement text. |
+| `aq.rewrite_text(path, function)` | `string`, callback | `int` | In-place text rewrite. Callback receives `(path, text)` and returns replacement text. Symlinks are written through like `aq.write_text(...)`. |
 | `aq.rewrite_text_glob(pattern, function)` | `string`, callback | `list[dict]` | Batch text rewrite over matching files. |
 | `aq.hash_file(path, algorithm = "sha256", encoding = "hex")` | `string`, `string`, `string` | `string` | Hashes raw file bytes, including binary payloads. |
 | `aq.read(path)` | `string` | `value` | Reads and parses another file using normal detection rules. |
@@ -336,15 +343,15 @@ These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-fil
 | `aq.read_glob_as(pattern, format)` | `string`, `string` | `list[dict]` | Explicit format override. |
 | `aq.read_glob_all(pattern)` | `string` | `list[dict]` | Returns `[{path, index, value}]`. |
 | `aq.read_glob_all_as(pattern, format)` | `string`, `string` | `list[dict]` | Explicit format override. |
-| `aq.write_text(path, text, parents = False)` | `string`, `string`, `bool` | `int` | Atomically writes UTF-8 text and returns bytes written. |
+| `aq.write_text(path, text, parents = False)` | `string`, `string`, `bool` | `int` | Atomically writes UTF-8 text and returns bytes written. If `path` is a symlink, the write goes through to its target and the link is kept. |
 | `aq.write_text_batch(entries, parents = False)` | `list[dict]`, `bool` | `list[dict]` | Writes `[{path, text}]` and returns `[{path, bytes}]`. |
 | `aq.write(path, value, format, compact = False, parents = False)` | `string`, `value`, `string`, `bool`, `bool` | `int` | Atomically writes one rendered value. |
 | `aq.write_all(path, values, format, compact = False, parents = False)` | `string`, `values`, `string`, `bool`, `bool` | `int` | Atomically writes a multi-result rendering. |
 | `aq.write_batch(entries, format, compact = False, parents = False)` | `list[dict]`, `string`, `bool`, `bool` | `list[dict]` | Writes `[{path, value}]` and returns `[{path, bytes}]`. |
 | `aq.write_batch_all(entries, format, compact = False, parents = False)` | `list[dict]`, `string`, `bool`, `bool` | `list[dict]` | Writes `[{path, values}]` and returns `[{path, bytes}]`. |
-| `aq.stat(path)` | `string` | `dict          | None` | Basic metadata for one path. |
-| `aq.copy(source, destination, overwrite = False)` | `string`, `string`, `bool` | `int` | Copies one file and returns the copied byte count. |
-| `aq.rename(source, destination, overwrite = False)` | `string`, `string`, `bool` | `string` | Renames or moves a path and returns the resolved destination. |
+| `aq.stat(path)` | `string` | `dict \| None` | Basic metadata for one path. |
+| `aq.copy(source, destination, overwrite = False)` | `string`, `string`, `bool` | `int` | Copies one regular file and returns the copied byte count. The copy is written to a temporary file next to the destination and renamed into place. Errors if the source is missing or not a file, if the destination is a directory, or if source and destination resolve to the same file. An existing destination is only replaced with `overwrite = True`; a symlink destination is written through to its target. |
+| `aq.rename(source, destination, overwrite = False)` | `string`, `string`, `bool` | `string` | Renames or moves a path and returns the resolved destination. The source must exist. With `overwrite = True`, the OS rename replaces an existing file (or empty directory on platforms that allow it); a non-empty directory destination is never deleted. |
 | `aq.remove(path, recursive = False, missing_ok = False)` | `string`, `bool`, `bool` | `bool` | Removes a file or directory. |
 | `load("...")` | relative or absolute path | module names | Enabled for local Starlark files when filesystem capability is on. |
 
@@ -353,8 +360,8 @@ These require `--starlark-filesystem` or `--starlark-unsafe`. In `--starlark-fil
 These stay gated behind explicit flags even though `dir(aq)` will still show the names.
 
 | Helper | Requires | Inputs | Returns | Notes |
-| --------------------- | ------------------------ | -------- | ---------- | ---------------------------------------------------------- | ------------------------------- |
-| `aq.env(name)` | `--starlark-environment` | `string` | `string    | None` | Reads one environment variable. |
+| --- | --- | --- | --- | --- |
+| `aq.env(name)` | `--starlark-environment` | `string` | `string \| None` | Reads one environment variable. |
 | `aq.timestamp()` | `--starlark-time` | none | `datetime` | Current UTC datetime. |
 | `aq.now()` | `--starlark-time` | none | `datetime` | Alias-style current UTC datetime helper. |
 | `aq.today()` | `--starlark-time` | none | `date` | Current UTC date. |
@@ -482,7 +489,7 @@ printf '%s\n' '{"metadata":{"labels":{"tier":"backend ","name":" api "}},"items"
 ```
 
 ```json
-{ "metadata": { "labels": { "tier": "BACKEND", "name": "api" } }, "items": ["one", 2] }
+{"metadata":{"labels":{"tier":"BACKEND","name":"api"}},"items":["one",2]}
 ```
 
 Generate a TOML config with no input:
@@ -510,5 +517,6 @@ For the broader command catalog, see `examples/starlark/README.md` in the repo r
 Current limits:
 
 - `timedelta` is currently a Starlark-only value. It cannot be emitted directly as an `aq` output value or rendered to output formats.
-- `--stream` and `--explain` are not supported in Starlark mode yet.
+- `--line-stream` and `--explain` are not supported in Starlark mode yet.
+- There are no time or memory limits on Starlark scripts. A script that loops forever or allocates without bound runs until it is killed.
 - The `aq.*` surface is intentionally curated rather than exhaustive. It now covers a useful path/filesystem layer, but richer schema helpers and broader format helpers are still future work.

@@ -7,6 +7,6 @@ Suggested workflow:
    - the command you run today with `jq` or `yq`
    - the expected stdout or in-place rewrite
    - any details that matter, such as multi-doc YAML, ordering, comments, or fields that must not change
-3. I will turn those into minimized committed fixtures under `tests/fixtures/` and add explicit tests in `tests/cli.rs`.
+3. Minimize them into committed fixtures under `tests/fixtures/` and add explicit tests in `tests/cli.rs`.
 
 This directory is not loaded automatically by the test suite. It is a staging area for real-world examples.

@@ -1,153 +1,160 @@
 # Performance
 
-This document summarizes the current local `aq` vs `jq` benchmark results for
-the harvested upstream jq direct-success test corpus.
+`aq` is faster than jq, gojq, and jaq on almost every workload over
+real-sized inputs: across the benchmark suite it takes 0.35x jq's time and
+0.52x jaq's. Large JSONL is evaluated on every core, so record filters run 4
+to 10 times faster than any of them. Format conversion is 3 to 140 times
+faster than yq, dasel, and Miller. The exception is tiny inputs, where process
+startup decides and aq can be up to 0.5 ms slower than jq. All numbers were
+measured on one shared 48-thread Linux machine (WSL2), so expect 5 to 15% noise
+between runs.
 
-The raw machine-generated artifacts live in the repository at:
+The dev shell (`default.nix`) provides every tool compared here: jq, gojq,
+jaq, yq, dasel, Miller, hyperfine, perf, and GNU time.
 
-- `benchmarks/jq-upstream-benchmark.md`
-- `benchmarks/jq-upstream-benchmark.json`
+## Benchmark suite
 
-## Setup
+`scripts/large_benchmark.py` generates seeded datasets (1k, 20k, and 150k
+records as JSON, JSONL, CSV, YAML, and TOML, plus deeply nested documents) and
+times about 40 cases against jq 1.8.2, gojq, jaq, yq, and optionally a jq
+master build. Every aq result is checked against jq's output; the other tools
+are timed only. The full tables, with peak memory, are in
+[`benchmarks/large-benchmark.md`](https://github.com/jpetrucciani/aq/blob/main/benchmarks/large-benchmark.md)
+(1k, 20k, and fixed cases) and
+[`benchmarks/large-benchmark-150k.md`](https://github.com/jpetrucciani/aq/blob/main/benchmarks/large-benchmark-150k.md).
 
-- Sources: jq upstream `tests/base64.test`, `tests/jq.test`, `tests/man.test`,
-  `tests/manonig.test`, `tests/onig.test`, `tests/optional.test`, and
-  `tests/uri.test`
-- Harvested direct-success cases: `836`
-- Comparable cases in this workspace: `833`
-- `aq` binary: `target/release/aq`
-- `jq` binary: local jq master build at
-  `tmp/jq-master/build/install-pure/bin/jq`
-- jq version: `jq-master-69785bf-dirty`
-- Warmup runs per case: `1`
-- Measured runs per case: `3`
-- Per-run timeout: `10.0s`
+```bash
+cargo build --release
+python3 scripts/large_benchmark.py --sizes small,medium,-
+python3 scripts/large_benchmark.py --sizes large \
+  --json-out benchmarks/large-benchmark-150k.json \
+  --markdown-out benchmarks/large-benchmark-150k.md
+```
 
-The benchmark command is:
+Each run takes 2 to 3 minutes. `--only` narrows the cases, and
+`--jq-master-binary` adds a jq master column.
+
+| Size | Pairs | aq/jq | aq/gojq | aq/jaq |
+| ---- | ----: | ----: | ------: | -----: |
+| small (1k records, ~0.4 MB) | 42 | 0.56x | 0.43x | 0.73x |
+| medium (20k records, ~7 MB) | 42 | 0.21x | 0.24x | 0.39x |
+| large (150k records, ~55 MB) | 9 | 0.24x | 0.26x | 0.34x |
+| startup and deep nesting | 7 | 0.78x | 0.56x | 0.78x |
+| **all** | **100** | **0.35x** | **0.33x** | **0.52x** |
+
+Ratios are geometric means; below `1.00x` means aq is faster. aq was faster
+than jq in 93 pairs, than gojq in 97 of the 98 it could run (gojq has no `-S`),
+and than jaq in 95, with no output mismatches. Against yq, on the 31 pairs yq
+could run, aq took 0.12x the time.
+
+The biggest wins over jq are `walk` (0.05x), `with_entries` (0.10x), and
+counting scalar paths (0.11x). The losses are startup-bound: `-n 1` and tiny
+inputs (1.4x to 1.5x), a 1k-record `reduce` that appends to an array (1.4x),
+1k-row CSV (1.2x), and three deep-nesting cases within 5% of jq.
+
+## Format conversion
+
+The `format_benchmark` shell script runs hyperfine on the 20k-record datasets
+(run the benchmark suite once first to generate them) and writes
+[`benchmarks/format-benchmark.md`](https://github.com/jpetrucciani/aq/blob/main/benchmarks/format-benchmark.md).
+It is timing only; CSV shapes differ, since aq reads rows as arrays and the
+others as objects.
+
+| Case | aq | jq | gojq | jaq | yq | dasel | Miller |
+| ---- | -: | -: | ---: | --: | -: | ----: | -----: |
+| startup (`-n 1`) | 2.1ms | 1.9ms | 2.4ms | 2.2ms | 4.5ms | | |
+| JSONL select | 11ms | 60ms | 101ms | 47ms | | | 257ms |
+| JSON to YAML | 176ms | | | | 1.28s | 1.31s | |
+| YAML to JSON | 194ms | | | | 1.26s | 0.89s | |
+| TOML to JSON | 144ms | | | | 19.8s | 0.59s | |
+| CSV to JSON | 19ms | | | | 1.73s | 0.33s | 66ms |
+
+## Before and after
+
+What the latest round of work changed, on the 20k-record (7 MB) dataset.
+"Before" is the build that preceded it; times are hyperfine means.
+
+| Case | Query | Before | Now | jq 1.8.2 | jaq 3.1 |
+| ---- | ----- | -----: | --: | -------: | ------: |
+| parse | `length` | 73ms | 30ms | 119ms | 44ms |
+| compact | `-c .` | 102ms | 37ms | 161ms | 74ms |
+| sort keys | `-S -c .` | 214ms | 63ms | 185ms | 79ms |
+| reduce into object | `reduce .[] as $r ({}; .[$r.addr.city] += 1)` | 119ms | 40ms | 175ms | 61ms |
+| tostring | `.[] \| .addr \| tostring` | 117ms | 42ms | 125ms | 61ms |
+| arithmetic | `map(.age * 2 + .score / 3 - 1)` | 97ms | 35ms | 149ms | 62ms |
+| group_by | `group_by(.addr.city) \| map(...)` | 106ms | 41ms | 152ms | 89ms |
+| walk | `walk(if type == "string" then ascii_downcase else . end)` | 206ms | 98ms | 2.07s | 682ms |
+| JSONL select | `select(.age > 85) \| .id` | 48ms | 11ms | 60ms | 47ms |
+| deep round trip | `map(tojson \| fromjson)` on 1,000-deep trees | 290ms | 71ms | 231ms | 107ms |
+| startup | `-n 1` | 1.5ms | 2.1ms | 2.0ms | 1.8ms |
+
+On the 150k-record JSONL file (55 MB), `select(.age > 85) | .id` takes 43ms
+against jaq's 346ms and jq's 433ms, at 128 MB peak memory (68 MB on one
+thread).
+
+## What makes it fast
+
+- **mimalloc.** The global allocator is mimalloc, which halves the time of
+  allocation-heavy work such as parsing and object construction. It costs
+  about 0.5 ms of startup, mostly committing its first memory arena.
+- **Parallel JSONL.** JSONL input over 4 MB is split into chunks of whole lines
+  that are parsed and evaluated on every core, with results written in input
+  order. It applies when the query treats each input on its own (no `input`,
+  `inputs`, `debug`, `-s`, or `-n`) and the output is JSON.
+- **Shared values.** Arrays and objects are reference-counted and copied only
+  when they are modified while shared. Passing a value through `.`, a variable,
+  or `reduce` costs a pointer copy, not a deep clone; so do update-assignments
+  like `.[$k] += 1` on a `reduce` accumulator.
+- **Cheap scopes.** Variables live in a persistent list and function bodies and
+  arguments are shared, so binding `$x` or calling a function copies pointers,
+  not scopes or syntax trees.
+- **In-place accumulation.** When `+` owns an unshared left operand, it extends
+  it in place. `reduce ... (. + [$i])` and string or object accumulation run in
+  linear time instead of quadratic.
+- **Direct parsing.** JSON is deserialized straight into `aq`'s value type, with
+  no intermediate tree. Decimals that a double prints back exactly are stored
+  as doubles; only the rest keep their source text.
+- **Streaming evaluation.** JSON and JSONL inputs are evaluated one value at a
+  time as they are parsed, and results are written as they are produced, so
+  memory stays flat on record streams.
+- **No teardown.** Inputs and results larger than 1 MB are left for the OS to
+  reclaim at exit instead of being freed piece by piece.
+
+Object keys are hashed with foldhash rather than the standard library's
+SipHash. Calls in tail position run in the caller's loop instead of on a new
+stack frame, so `def f: if . == 0 then . else (. - 1 | f) end; 50000 | f` takes
+7 ms (jq 9 ms, jaq 12 ms). Other recursion costs about 3 KB of stack per level.
+
+## jq's test corpus
+
+`scripts/jq_upstream_benchmark.py` times every harvested jq success case that
+both tools pass, one warmup and three measured runs each. Raw results are in
+[`benchmarks/jq-upstream-benchmark.md`](https://github.com/jpetrucciani/aq/blob/main/benchmarks/jq-upstream-benchmark.md)
+and the matching `.json` file.
 
 ```bash
 python3 scripts/jq_upstream_benchmark.py \
   --jq-binary "$PWD/tmp/jq-master/build/install-pure/bin/jq"
 ```
 
-Use an absolute jq path here. The harness changes working directories while it
-runs module and fixture cases.
+Use an absolute jq path; the harness changes directories while it runs module
+cases. The comparison binary is a local jq master build (`69785bf`).
 
-## Headline
+| Metric | Value |
+| ------ | ----: |
+| Harvested cases | 908 |
+| Compared | 862 |
+| aq faster / jq faster / about equal | 9 / 834 / 19 |
+| Sum of medians, jq / aq | 1.640s / 2.203s |
+| Median aq/jq | 1.37x |
+| Geometric mean aq/jq | 1.37x |
 
-On the latest local jq-master run, `aq` is broadly at parity with jq and
-slightly ahead on aggregate.
+Most of these cases take 1 to 3 ms, so process startup decides them, and this
+is where mimalloc's startup cost shows: before it, the same corpus measured
+0.93x to 0.99x. The harness runs inside the dev shell, whose large environment
+also makes mimalloc's scan for `MIMALLOC_*` options slower than in a typical
+shell. 46 cases are uncomparable, mostly because the local jq build predates
+newer upstream tests and fails them as well.
 
-Aggregate results from the saved report:
-
-- Compared cases: `833`
-- `aq` faster cases: `411`
-- `jq` faster cases: `185`
-- Roughly equal cases: `237`
-- Uncomparable cases: `3`
-- Sum of jq medians: `1.343s`
-- Sum of aq medians: `1.261s`
-- Median `aq/jq` ratio: `0.95x`
-- Geometric mean `aq/jq` ratio: `0.96x`
-
-Interpretation:
-
-- Ratios below `1.00x` mean `aq` is faster.
-- Ratios above `1.00x` mean `aq` is slower.
-
-The current release build is in the same performance tier as jq master on this
-corpus, with a small overall aggregate edge to `aq`.
-
-## Startup
-
-Focused local one-shot measurements against the same jq-master build came out
-to:
-
-- `aq -n null`: about `1.30ms`
-- `jq -n null`: about `1.50ms`
-- `aq . --compact` on `{"a":1}`: about `1.32ms`
-- `jq . -c` on `{"a":1}`: about `1.35ms`
-
-So startup is also essentially at parity, with `aq` slightly ahead in these
-small local checks.
-
-## Notable Wins
-
-The biggest speedups in the current run were:
-
-- jq case `#391`, datetime roundtrip pipeline:
-  jq `27.34ms`, aq `2.21ms`, `0.08x`
-- jq case `#512`, deep `tojson` / `fromjson` / `flatten` case:
-  jq `11.36ms`, aq `2.71ms`, `0.24x`
-- jq case `#513`, deep `tojson` and `fromjson` depth-limit case:
-  jq `5.21ms`, aq `2.86ms`, `0.55x`
-
-These are real wins, but they are no longer representative of the whole story.
-Against jq master, most of the suite is clustered much closer to parity.
-
-## Notable Slowdowns
-
-The largest remaining slowdowns in the current run were:
-
-- jq case `#104`, destructuring swap:
-  jq `1.46ms`, aq `2.23ms`, `1.52x`
-- `manonig.test` case `#8`, regex global match:
-  jq `1.38ms`, aq `1.93ms`, `1.40x`
-- jq case `#468`, `try input catch .`:
-  jq `1.57ms`, aq `2.16ms`, `1.38x`
-
-These are still small absolute differences, but they are the main places where
-plain jq master is currently tighter.
-
-## Heaviest Cases
-
-The heaviest cases called out in the saved report were:
-
-1. jq case `#512`
-   `reduce range(9999) as $_ ([];[.]) | tojson | fromjson | flatten`
-   jq `11.36ms`, aq `2.71ms`, `0.24x`
-
-2. jq case `#513`
-   `reduce range(10000) as $_ ([];[.]) | tojson | try (fromjson) catch . | (contains("<skipped: too deep>") | not) and contains("Exceeds depth limit for parsing")`
-   jq `5.21ms`, aq `2.86ms`, `0.55x`
-
-3. jq case `#391`
-   `last(range(365 * 67)|("1970-03-01T01:02:03Z"|strptime("%Y-%m-%dT%H:%M:%SZ")|mktime) + (86400 * .)|strftime("%Y-%m-%dT%H:%M:%SZ")|strptime("%Y-%m-%dT%H:%M:%SZ"))`
-   jq `27.34ms`, aq `2.21ms`, `0.08x`
-
-The deep JSON cases are still where most of the absolute time is, even though
-two of the three are already wins.
-
-## Caveats
-
-This benchmark compares `aq` against a local jq-master build, not against the
-older local `jq 1.8.1` baseline used earlier in the project.
-
-There are `3` uncomparable cases in this workspace. In those cases, the local
-jq-master build failed while `aq` produced the expected upstream result:
-
-- `modulemeta`
-- `modulemeta | .deps | length`
-- `modulemeta | .defs | length`
-
-The saved benchmark therefore represents:
-
-- a strict local `aq` vs local jq-master performance comparison
-- on the harvested upstream direct-success corpus
-- with three jq-master local-build exceptions in the module metadata slice
-
-## Current Read
-
-Current assessment:
-
-- `aq` is competitive with a current jq-master build on the harvested upstream
-  corpus
-- overall performance is near parity, with a modest aggregate edge to `aq`
-- remaining performance work is targeted rather than structural
-
-The best remaining optimization targets are:
-
-- deep `tojson` and `fromjson` workloads, especially jq case `#512`
-- low-millisecond overhead in simple map and arithmetic pipelines
-- module metadata behavior, if we want cleaner apples-to-apples comparison on
-  the last uncomparable cases
+The heavy cases still favor aq, for example a `strptime`/`mktime`/`strftime`
+round trip over 24,455 dates; see the report for the full list.
