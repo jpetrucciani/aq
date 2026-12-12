@@ -96,24 +96,29 @@ jobs:
             artifact_suffix: linux-amd64-musl
             static_name: aq-x86_64-linux
             is_musl: true
+            use_pgo: true
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             artifact_name: aq
             artifact_suffix: linux-aarch64-musl
             static_name: aq-aarch64-linux
             is_musl: true
+            use_pgo: true
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: aq
             artifact_suffix: macos-aarch64
             static_name: aq-aarch64-darwin
             is_musl: false
+            # PGO-instrumented binaries segfault at exit on macos-26-arm64 with rustc 1.100.
+            use_pgo: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: aq.exe
             artifact_suffix: windows-amd64
             static_name: ''
             is_musl: false
+            use_pgo: true
 
     steps:
       - name: checkout
@@ -133,13 +138,14 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
-          components: llvm-tools-preview
+          components: ${{ matrix.use_pgo && 'llvm-tools-preview' || '' }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
       - name: build PGO-instrumented binary
+        if: matrix.use_pgo
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -147,6 +153,7 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_PROFILE_RELEASE_STRIP: 'false'
+          CARGO_PROFILE_RELEASE_LTO: 'false'
         run: |
           set -euo pipefail
           TEMP_ROOT="${RUNNER_TEMP}"
@@ -157,13 +164,6 @@ jobs:
           PGO_TARGET_DIR="${TEMP_ROOT}/aq-pgo-target-${TARGET}"
           rm -rf "${PGO_DIR}" "${PGO_TARGET_DIR}"
           mkdir -p "${PGO_DIR}"
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            export CARGO_PROFILE_RELEASE_LTO=fat
-            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
-            export CARGO_PROFILE_RELEASE_PANIC=unwind
-          else
-            export CARGO_PROFILE_RELEASE_LTO=false
-          fi
           EXTRA_FLAGS=""
           if [ "${IS_MUSL}" = "true" ]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
@@ -173,6 +173,7 @@ jobs:
               --target "${TARGET}" --target-dir "${PGO_TARGET_DIR}"
 
       - name: collect and merge PGO profiles
+        if: matrix.use_pgo
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -212,27 +213,33 @@ jobs:
           ls -lh "${PGO_DIR}/merged.profdata"
           rm -rf "${PGO_TARGET_DIR}"
 
-      - name: build PGO-optimized release binary
+      - name: build release binary
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
           IS_MUSL: ${{ matrix.is_musl }}
+          USE_PGO: ${{ matrix.use_pgo }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
-          TEMP_ROOT="${RUNNER_TEMP}"
-          if command -v cygpath >/dev/null 2>&1; then
-            TEMP_ROOT="$(cygpath -m "${RUNNER_TEMP}")"
-          fi
-          PGO_DIR="${TEMP_ROOT}/aq-pgo-${TARGET}"
           EXTRA_FLAGS=""
           if [ "${IS_MUSL}" = "true" ]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
-          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=${PGO_DIR}/merged.profdata" \
-            cargo build --release --locked --all-features --target "${TARGET}"
-          rm -rf "${PGO_DIR}"
+          if [ "${USE_PGO}" = "true" ]; then
+            TEMP_ROOT="${RUNNER_TEMP}"
+            if command -v cygpath >/dev/null 2>&1; then
+              TEMP_ROOT="$(cygpath -m "${RUNNER_TEMP}")"
+            fi
+            PGO_DIR="${TEMP_ROOT}/aq-pgo-${TARGET}"
+            RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=${PGO_DIR}/merged.profdata" \
+              cargo build --release --locked --all-features --target "${TARGET}"
+            rm -rf "${PGO_DIR}"
+          else
+            RUSTFLAGS="${EXTRA_FLAGS}" \
+              cargo build --release --locked --all-features --target "${TARGET}"
+          fi
 
       - name: verify binary and package artifacts
         shell: bash
