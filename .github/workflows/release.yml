@@ -146,17 +146,25 @@ jobs:
           IS_MUSL: ${{ matrix.is_musl }}
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
+          CARGO_PROFILE_RELEASE_STRIP: 'false'
+          CARGO_PROFILE_RELEASE_LTO: 'false'
         run: |
           set -euo pipefail
-          rm -rf target/pgo-data target/pgo-gen
-          mkdir -p target/pgo-data
+          TEMP_ROOT="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -m "${RUNNER_TEMP}")"
+          fi
+          PGO_DIR="${TEMP_ROOT}/aq-pgo-${TARGET}"
+          PGO_TARGET_DIR="${TEMP_ROOT}/aq-pgo-target-${TARGET}"
+          rm -rf "${PGO_DIR}" "${PGO_TARGET_DIR}"
+          mkdir -p "${PGO_DIR}"
           EXTRA_FLAGS=""
           if [ "${IS_MUSL}" = "true" ]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
-          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-generate=target/pgo-data" \
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-generate=${PGO_DIR}" \
             cargo build --release --locked --all-features \
-              --target "${TARGET}" --target-dir target/pgo-gen
+              --target "${TARGET}" --target-dir "${PGO_TARGET_DIR}"
 
       - name: collect and merge PGO profiles
         shell: bash
@@ -165,8 +173,15 @@ jobs:
           ARTIFACT_NAME: ${{ matrix.artifact_name }}
         run: |
           set -euo pipefail
-          BIN="target/pgo-gen/${TARGET}/release/${ARTIFACT_NAME}"
-          bash scripts/pgo_train.sh "${BIN}" "target/pgo-data"
+          TEMP_ROOT="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -m "${RUNNER_TEMP}")"
+          fi
+          PGO_DIR="${TEMP_ROOT}/aq-pgo-${TARGET}"
+          PGO_TARGET_DIR="${TEMP_ROOT}/aq-pgo-target-${TARGET}"
+          BIN="${PGO_TARGET_DIR}/${TARGET}/release/${ARTIFACT_NAME}"
+
+          bash scripts/pgo_train.sh "${BIN}" "${PGO_DIR}"
 
           SYSROOT="$(rustc --print sysroot)"
           HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
@@ -187,9 +202,9 @@ jobs:
             exit 1
           fi
 
-          "${LLVM_PROFDATA}" merge -o target/pgo-data/merged.profdata target/pgo-data/*.profraw
-          ls -lh target/pgo-data/merged.profdata
-          rm -rf target/pgo-gen
+          "${LLVM_PROFDATA}" merge -o "${PGO_DIR}/merged.profdata" "${PGO_DIR}"/*.profraw
+          ls -lh "${PGO_DIR}/merged.profdata"
+          rm -rf "${PGO_TARGET_DIR}"
 
       - name: build PGO-optimized release binary
         shell: bash
@@ -200,13 +215,18 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
           set -euo pipefail
+          TEMP_ROOT="${RUNNER_TEMP}"
+          if command -v cygpath >/dev/null 2>&1; then
+            TEMP_ROOT="$(cygpath -m "${RUNNER_TEMP}")"
+          fi
+          PGO_DIR="${TEMP_ROOT}/aq-pgo-${TARGET}"
           EXTRA_FLAGS=""
           if [ "${IS_MUSL}" = "true" ]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
           fi
-          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=target/pgo-data/merged.profdata" \
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=${PGO_DIR}/merged.profdata" \
             cargo build --release --locked --all-features --target "${TARGET}"
-          rm -rf target/pgo-data
+          rm -rf "${PGO_DIR}"
 
       - name: verify binary and package artifacts
         shell: bash
