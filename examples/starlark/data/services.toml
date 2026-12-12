@@ -1,0 +1,26 @@
+baseline = "2.4.0"
+as_of = "2026-04-01T00:00:00Z"
+
+[[services]]
+name = "Auth Gateway"
+version = "2.4.0"
+deployed_at = "2026-03-28T14:30:00Z"
+owner = "identity"
+
+[[services]]
+name = "Billing Worker"
+version = "2.1.3"
+deployed_at = "2026-02-10T09:15:00Z"
+owner = "payments"
+
+[[services]]
+name = "Search Indexer"
+version = "1.9.8"
+deployed_at = "2025-12-19T22:00:00Z"
+owner = "discovery"
+
+[[services]]
+name = "Edge Proxy"
+version = "2.5.0-rc.1"
+deployed_at = "2026-03-31T18:45:00Z"
+owner = "platform"

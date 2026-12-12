@@ -1,0 +1,6 @@
+id,service,severity,started_at,resolved_at,summary
+INC-101,checkout-api,sev1,2026-03-01T10:00:00Z,2026-03-01T10:42:00Z,Redis pool exhaustion
+INC-102,search-indexer,sev2,2026-03-04T02:15:00Z,2026-03-04T02:35:00Z,Shard rebalance lag
+INC-103,checkout-api,sev1,2026-03-11T16:10:00Z,2026-03-11T17:05:00Z,Upstream payment timeout
+INC-104,auth-gateway,sev3,2026-03-18T08:00:00Z,2026-03-18T08:12:00Z,Stale JWKS cache
+INC-105,search-indexer,sev1,2026-03-22T19:30:00Z,2026-03-22T20:15:00Z,OOM kill on ingest node

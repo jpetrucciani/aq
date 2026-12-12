@@ -9,30 +9,32 @@ aq [OPTIONS] [EXPRESSION] [FILES]...
   files; it may appear at most once.
 - Results are a jq-style stream: each result is printed separately and nothing
   is collected into an array unless you ask for it with `--slurp`.
-- JSON and JSONL inputs are evaluated one value at a time as they are parsed,
-  like jq. If a later value is malformed, the results for earlier values are
-  printed first and then `aq` exits with status 5. Other formats are parsed in
-  full before evaluation starts. TOML and table output wait for every result,
-  since they render all results together.
+- JSON, JSONL, CSV, and TSV inputs are streamed and evaluated one value/row at a
+  time as they are parsed, like jq. If a later value is malformed, the results
+  for earlier values are printed first and then `aq` exits with status 5. YAML
+  and TOML are parsed before evaluation starts. TOML and table output wait for
+  every result, since they render all results together.
 - A runtime error, such as `error(...)` or adding a string to a number, is
   printed and evaluation moves on to the next input, as in jq. Only a parse
   error stops reading input.
-- JSONL input over 4 MB is evaluated on every core when the query handles each
-  input on its own: no `input`, `inputs`, or `debug`, no `-s` or `-n`, and JSON
-  or JSONL output. Results and errors come out exactly as they would on one
-  thread.
+- JSONL, CSV, and TSV inputs over 2 MiB are evaluated in parallel across every
+  core when the query handles each record on its own: no `input`, `inputs`,
+  `debug`, or `stderr`, no `-s` or `-n`, and an ordered chunk-renderable output
+  format (JSON, JSONL, YAML, CSV, or TSV). Large top-level JSON arrays and
+  anchor-free YAML streams also parallelize element evaluation and rendering.
+  Results and errors come out in exact input order.
 
 ## Formats
 
 | Format | Read | Write | Notes |
 | ------ | ---- | ----- | ----- |
 | `json` | yes | yes | Input may be a single value or a whitespace-separated stream of values, like jq. |
-| `jsonl` | yes | yes | One value per line; blank lines are ignored. |
-| `yaml` | yes | yes | Multi-document input and output. Scalar mapping keys such as `200:` are read as strings. `.inf`/`.nan` are floats. |
-| `toml` | yes | yes | Output must be exactly one object. Local dates, times, and datetimes round-trip as TOML values and render as strings in other formats. |
-| `csv` | yes | yes | Each row is an array of strings. Each output result must be an array of scalars. |
+| `jsonl` (`ndjson`) | yes | yes | One value per line (`.jsonl` or `.ndjson`); blank lines are ignored. |
+| `yaml` (`yml`) | yes | yes | Pure-Rust YAML 1.2 Core Schema (`yes`/`no`/`on`/`off` stay strings). Multi-document `---`, anchors/aliases, and custom `!Tag` values round-trip. Duplicate mapping keys are rejected. Scalar mapping keys such as `200:` are read as strings; `.inf`/`.nan` are floats. |
+| `toml` | yes | yes | Output must be exactly one object and cannot contain `null` values. Local dates, times, and datetimes round-trip as TOML values and render as strings in other formats. |
+| `csv` | yes | yes | Each row is an array of strings (or inferred scalars with `--tabular-coercion infer-scalars`). Each output result must be an array of scalars. |
 | `tsv` | yes | yes | Like CSV, with backslash escapes for tab, newline, carriage return, and backslash. |
-| `table` | no | yes | Human-readable output only. Objects become keyed columns, arrays indexed columns, scalars a single `value` column. |
+| `table` | no | yes | Human-readable output only. Objects become keyed columns, arrays indexed columns, scalars a single `value` column. A single top-level array of objects or arrays is expanded into rows, and numeric columns are right-aligned. |
 
 ### Choosing the input format
 
@@ -79,46 +81,51 @@ aq -o json -c --tabular-coercion infer-scalars . people.csv # [1,"alice"]
 
 | Flag | Meaning |
 | ---- | ------- |
-| `-p, --input-format <FMT>` | Force the input reader. (`-f FMT` still works when no file named FMT exists, with a deprecation warning.) |
-| `-f, --from-file FILE` | Read the query from FILE, as jq does. The first positional argument is then an input file. |
+| `-p, --input-format <FMT>` | Force the input reader (`json`, `jsonl`/`ndjson`, `toml`, `yaml`/`yml`, `csv`, `tsv`). (`-f FMT` still works when no file named FMT exists, with a deprecation warning.) |
+| `-f, --from-file FILE` | Read the query from FILE, as jq does. The first positional argument is then an input file. Cannot be combined with Starlark modes. |
 | `-s, --slurp` | Read every input document into one array before evaluating. |
 | `-R, --raw-input` | Treat each input line as a string. |
 | `-n, --null-input` | Evaluate once against `null`. File arguments stay readable through `input`/`inputs`; stdin is read only if the query uses them. |
 | `--stream` | Turn each input into jq's `[path, leaf]` events, as `tostream` does. |
-| `--seq` | Accept RFC 7464 input (each value preceded by RS, 0x1e) and write RS before each JSON result. |
 | `--line-stream` | Evaluate JSONL or `--raw-input` one line at a time as it arrives; see below. |
-| `--tabular-coercion <MODE>` | `strings` or `infer-scalars` for CSV/TSV input. |
+| `--tabular-coercion <MODE>` | `strings` (default) or `infer-scalars` for CSV/TSV input. |
 
 ## Output options
 
 | Flag | Meaning |
 | ---- | ------- |
-| `-o, --output-format <FMT>` | Output writer. |
-| `-c, --compact` | Compact rendering where the format supports it. |
+| `-o, --output-format <FMT>` | Output writer (`json`, `jsonl`/`ndjson`, `toml`, `yaml`/`yml`, `csv`, `tsv`, `table`). |
+| `-c, --compact` (`--compact-output`) | Compact rendering where the format supports it. |
 | `-r, --raw-output` | Print strings without JSON quoting. |
 | `-j, --join-output` | Raw output with no newline between results. |
 | `--raw-output0` | Raw output with each result terminated by NUL. |
 | `-S, --sort-keys` | Sort object keys. |
-| `--indent <N>` / `--tab` | JSON indentation; `--indent -1` means tabs. |
+| `--indent <N>` / `--tab` | JSON indentation (`-1..=7`, default `2`; `--indent -1` means tabs). |
 | `-a, --ascii-output` | Escape every non-ASCII character as `\uXXXX`. As in jq, strings print as JSON even with `-r`. |
+| `--seq` | Write ASCII RS (`0x1e`) before each JSON/JSONL result (RFC 7464 text sequences); RS-prefixed input is also accepted. |
 | `--unbuffered` | Flush after each result. |
-| `-C, --color-output` / `-M, --monochrome-output` | Force or disable color. Color is automatic on a TTY unless `NO_COLOR` is set. |
+| `-C, --color-output` (`--color`) / `-M, --monochrome-output` (`--no-color`) | Force or disable color. Color is automatic on a TTY unless `NO_COLOR` is set. |
 
 Numbers keep their written precision: big integers and long decimals are not
 rounded through doubles. As in jq 1.8, infinities print as
 `±1.7976931348623157e+308` and NaN prints as `null`.
 
-## Query variables
+## Query variables & modules
 
 These work like jq's flags of the same names: `--arg NAME VALUE`,
 `--argjson NAME JSON`, `--rawfile NAME PATH`, `--slurpfile NAME PATH`, and
 `--args` / `--jsonargs` to turn the remaining arguments into
 `$ARGS.positional`. `-L, --library-path DIR` adds a directory to the module
-search path for `import` and `include`.
+search path for `import` and `include`:
+
+```bash
+aq -L ./lib 'import "helpers" as h; h::normalize' data.json
+```
 
 ## In-place rewrites
 
-`-i, --in-place` rewrites each file argument with the query's result.
+`-i, --in-place` rewrites each file argument with the query's result (supported
+in both jq query mode and `--starlark` / `-F/--starlark-file` mode).
 
 - Every file is evaluated and rendered first. Files are replaced only if all of
   them succeed, so a bad file leaves every file untouched.
@@ -129,19 +136,22 @@ search path for `import` and `include`.
 - JSON and TOML rewrites need exactly one result; YAML can write several
   documents.
 - Comments and formatting are not preserved.
-- `-i` rejects raw output modes, `table` output, `-e`, and stdin.
+- `-i` rejects raw input/output modes (`-R`, `-r`, `-j`, `--raw-output0`),
+  `table` output, `-n`, `-e`, `--line-stream`, `--explain`, `-P`, and stdin.
 
 ```bash
 aq -i '.version = "2.0"' Cargo.toml
 aq -i 'del(.metadata.annotations)' k8s/*.yaml
+aq -i -F examples/starlark/clean_k8s_metadata.star k8s/*.yaml
 ```
 
 ## Streaming
 
 `--line-stream` evaluates the query once per JSONL line (or per raw line with
-`-R`) and prints results as it goes, so it works on unbounded input. The full query
-language is available inside each record. It rejects `input`/`inputs`,
-`--null-input`, and YAML, TOML, or table output.
+`-R`) and prints results as it goes, so it works on unbounded input. The full
+query language is available inside each record. It rejects `input`/`inputs`,
+`--slurp`, `--null-input`, `-e`, `--in-place`, Starlark modes, and YAML, TOML,
+or table output.
 
 ```bash
 tail -f access.jsonl | aq --line-stream -c 'select(.status >= 500) | {path, status}'
@@ -152,11 +162,12 @@ tail -f access.jsonl | aq --line-stream -c 'select(.status >= 500) | {path, stat
 | Code | Meaning |
 | ---- | ------- |
 | `0` | Success. |
-| `1` | With `-e`: the last result was `false` or `null`. Also unsupported flag combinations and other general errors. |
+| `1` | With `-e`: the last result was `false` or `null`. Also Starlark runtime errors, unsupported flag combinations, and general errors. |
 | `2` | Unknown flag or invalid flag value, or a file could not be read or written. |
-| `3` | The expression failed to parse. |
+| `3` | The query or Starlark source failed to parse. |
 | `4` | With `-e`: there were no results. |
-| `5` | The last input failed with a runtime error (`error(...)`, a failed operation), or input could not be parsed. |
+| `5` | The last input failed with a query runtime error (`error(...)`, a failed operation), or input could not be parsed. |
+| `N` | Custom exit code raised by `halt` (`0`) or `halt_error(N)`. |
 
 These match jq. Writing into a closed pipe, as in `aq . big.json | head`, exits
 `0` silently.
@@ -166,17 +177,26 @@ These match jq. Writing into a closed pipe, as in `aq . big.json | head`, exits
 | Variable | Meaning |
 | -------- | ------- |
 | `AQ_FLAGS` | Shell-style flags prepended to the command line, e.g. `AQ_FLAGS="-c -S"`. |
-| `AQ_DETECT_CONFLICTS` | Default for `--detect-conflicts`. |
+| `AQ_DETECT_CONFLICTS` | Default for `--detect-conflicts` (`warn-fallback`, `extension`, or `sniff`). |
+| `AQ_STARLARK_REPL_HISTORY` | History file path for `-P/--starlark-repl` (empty disables persistence). |
 | `NO_COLOR` | Disable automatic color. |
 
-## Other options
+## Shell completions & other options
 
-- `--explain` prints the parsed query and exits.
+- `--generate-completions <SHELL>` (alias `--completions`) prints completions
+  for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:
+  ```bash
+  # bash
+  source <(aq --completions bash)
+  # zsh
+  aq --completions zsh > "${fpath[1]}/_aq"
+  # fish
+  aq --completions fish > ~/.config/fish/completions/aq.fish
+  ```
+- `--explain` prints the parsed query AST and exits.
 - `-e, --exit-status` sets the exit code from the last result (see above).
-- `--generate-completions <SHELL>` prints completions for bash, zsh, fish,
-  elvish, or PowerShell.
-- `-F`, `-P`, `--starlark` and the other `--starlark-*` flags are covered in
-  [Starlark](/starlark).
+- `-F`, `-P`, `--starlark`, and the `--starlark-*` capability flags are covered
+  in [Starlark](/starlark).
 
 ## aq-specific builtins
 
@@ -187,11 +207,12 @@ On top of jq's builtins, `aq` adds a few conveniences:
 | Conversion | `to_number`, `to_bool`, `to_datetime` |
 | Statistics | `avg`, `median`, `stddev`, `percentile(p)`, `histogram(n)` |
 | Collections | `take(n)`, `skip(n)`, `columns`, `uniq_by(f)`, `sort_by_desc(f)`, `count_by(f)` |
-| Objects | `merge(obj)`, `merge_all(deep)`, `drop_nulls`, `sort_keys`, `pick(paths)`, `omit(paths)`, `rename(path; name)` |
-| Format metadata | `yaml_tag`, `csv_header`, `xml_attr` |
+| Objects | `merge(obj)` / `merge(obj; deep)`, `merge_all` / `merge_all(deep)`, `drop_nulls` / `drop_nulls(recursive)`, `sort_keys` / `sort_keys(recursive)`, `pick(paths)`, `omit(paths)`, `rename(path; name)` |
+| Format metadata | `yaml_tag` / `yaml_tag(tag)` (read, set, or strip YAML tags), `csv_header` / `csv_header(headers)` (turn CSV rows into keyed objects), `xml_attr(name)` (read `.attributes[name]` on object representations; `aq` has no XML parser) |
 
 ```bash
 aq -c '[.[] | .age] | {avg: avg, p90: percentile(90)}' users.json
 aq --slurp 'merge_all(true)' base.yaml env.yaml local.yaml
+aq -s -p csv 'csv_header' people.csv
 aq -c '.[] | omit(.password)' users.json
 ```

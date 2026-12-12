@@ -1,0 +1,14 @@
+service:
+  name: checkout-api
+  replicas: 8
+  timeout_ms: 800
+  features:
+    canary: true
+    idempotency: true
+    rate_limit: true
+database:
+  host: db-prod.internal
+  pool_size: 64
+  password: prod-super-secret-value
+metrics:
+  enabled: true

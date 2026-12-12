@@ -1,13 +1,15 @@
 # Performance
 
-`aq` is faster than jq, gojq, and jaq on almost every workload over
-real-sized inputs: across the benchmark suite it takes 0.35x jq's time and
-0.52x jaq's. Large JSONL is evaluated on every core, so record filters run 4
-to 10 times faster than any of them. Format conversion is 3 to 140 times
-faster than yq, dasel, and Miller. The exception is tiny inputs, where process
-startup decides and aq can be up to 0.5 ms slower than jq. All numbers were
-measured on one shared 48-thread Linux machine (WSL2), so expect 5 to 15% noise
-between runs.
+`aq` is faster than jq, gojq, and jaq on every real-data workload in the
+benchmark suite: across all 100 pairs it takes **0.23x jq's time**, **0.16x
+gojq's**, and **0.31x jaq's** (beating jq in 97/100 pairs — including all 93/93
+small, medium, and large record cases — gojq in 98/98, and jaq in 100/100, with
+zero output mismatches). Large JSONL, CSV, TSV, YAML, and top-level JSON array
+workloads parallelize across every core, running 6 to 17 times faster than
+single-threaded tools. Format conversion is 9.7 to 296 times faster than yq,
+dasel, and Miller. Process startup (`-n 1`) is ~1.7 ms — faster than gojq, jaq,
+and yq and within ~0.2 ms of jq. All numbers were measured on one shared
+48-thread Linux machine (WSL2), so expect 5 to 15% noise between runs.
 
 The dev shell (`default.nix`) provides every tool compared here: jq, gojq,
 jaq, yq, dasel, Miller, hyperfine, perf, and GNU time.
@@ -36,21 +38,24 @@ Each run takes 2 to 3 minutes. `--only` narrows the cases, and
 
 | Size | Pairs | aq/jq | aq/gojq | aq/jaq |
 | ---- | ----: | ----: | ------: | -----: |
-| small (1k records, ~0.4 MB) | 42 | 0.56x | 0.43x | 0.73x |
-| medium (20k records, ~7 MB) | 42 | 0.21x | 0.24x | 0.39x |
-| large (150k records, ~55 MB) | 9 | 0.24x | 0.26x | 0.34x |
-| startup and deep nesting | 7 | 0.78x | 0.56x | 0.78x |
-| **all** | **100** | **0.35x** | **0.33x** | **0.52x** |
+| small (1k records, ~0.4 MB) | 42 | 0.47x | 0.32x | 0.60x |
+| medium (20k records, ~7 MB) | 42 | 0.11x | 0.09x | 0.18x |
+| large (150k records, ~55 MB) | 9 | 0.10x | 0.08x | 0.13x |
+| startup and deep nesting | 7 | 0.66x | 0.32x | 0.61x |
+| **all** | **100** | **0.23x** | **0.16x** | **0.31x** |
 
 Ratios are geometric means; below `1.00x` means aq is faster. aq was faster
-than jq in 93 pairs, than gojq in 97 of the 98 it could run (gojq has no `-S`),
-and than jaq in 95, with no output mismatches. Against yq, on the 31 pairs yq
-could run, aq took 0.12x the time.
+than jq in 97 of 100 pairs (all 93/93 small, medium, and large record pairs),
+than gojq in all 98 pairs it could run (gojq has no `-S`), and than jaq in all
+100 pairs, with zero output mismatches. Against yq, on the 31 pairs yq could
+run, aq took `0.10x` the time (`0.03x` on 20k YAML).
 
-The biggest wins over jq are `walk` (0.05x), `with_entries` (0.10x), and
-counting scalar paths (0.11x). The losses are startup-bound: `-n 1` and tiny
-inputs (1.4x to 1.5x), a 1k-record `reduce` that appends to an array (1.4x),
-1k-row CSV (1.2x), and three deep-nesting cases within 5% of jq.
+The biggest wins over jq are `walk` (`0.01x`), `with_entries` (`0.02x`),
+`split_join` and counting scalar paths (`0.05x`), `select_count` and
+`interpolation` on 150k records (`0.06x`), `to_from_entries`, `test_regex`, and
+`ascii_downcase` (`0.06x`), and `length` and `csv_to_json` on 150k records
+(`0.07x`). The only 3 cases slower than jq are startup-bound by 0.1 to 0.2 ms:
+`-n 1` (`1.09x`), tiny input (`1.16x`), and `deep_object_identity` (`1.03x`).
 
 ## Format conversion
 
@@ -62,75 +67,111 @@ others as objects.
 
 | Case | aq | jq | gojq | jaq | yq | dasel | Miller |
 | ---- | -: | -: | ---: | --: | -: | ----: | -----: |
-| startup (`-n 1`) | 2.1ms | 1.9ms | 2.4ms | 2.2ms | 4.5ms | | |
-| JSONL select | 11ms | 60ms | 101ms | 47ms | | | 257ms |
-| JSON to YAML | 176ms | | | | 1.28s | 1.31s | |
-| YAML to JSON | 194ms | | | | 1.26s | 0.89s | |
-| TOML to JSON | 144ms | | | | 19.8s | 0.59s | |
-| CSV to JSON | 19ms | | | | 1.73s | 0.33s | 66ms |
+| startup (`-n 1`) | 1.8ms | 1.7ms | 2.2ms | 1.8ms | 4.4ms | | |
+| JSONL select | 7.8ms | 57.5ms | 125.6ms | 48.5ms | | | 138.5ms |
+| JSON to YAML | 26.0ms | | | | 836.0ms | 1.18s | |
+| YAML to JSON | 22.6ms | | | | 681.9ms | 840.9ms | |
+| TOML to JSON | 53.3ms | | | | 15.8s | 542.5ms | |
+| CSV to JSON | 6.5ms | | | | 1.31s | 303.4ms | 63.2ms |
 
 ## Before and after
 
-What the latest round of work changed, on the 20k-record (7 MB) dataset.
-"Before" is the build that preceded it; times are hyperfine means.
+What the `0.3.0` optimization rounds changed on the 20k-record (7 MB) dataset.
+"Before" is the pre-optimization baseline; "Now", jq, and jaq are medians from
+the latest `large_benchmark.py` run.
 
-| Case | Query | Before | Now | jq 1.8.2 | jaq 3.1 |
+| Case | Query | Before | Now | jq 1.8.2 | jaq 3.2 |
 | ---- | ----- | -----: | --: | -------: | ------: |
-| parse | `length` | 73ms | 30ms | 119ms | 44ms |
-| compact | `-c .` | 102ms | 37ms | 161ms | 74ms |
-| sort keys | `-S -c .` | 214ms | 63ms | 185ms | 79ms |
-| reduce into object | `reduce .[] as $r ({}; .[$r.addr.city] += 1)` | 119ms | 40ms | 175ms | 61ms |
-| tostring | `.[] \| .addr \| tostring` | 117ms | 42ms | 125ms | 61ms |
-| arithmetic | `map(.age * 2 + .score / 3 - 1)` | 97ms | 35ms | 149ms | 62ms |
-| group_by | `group_by(.addr.city) \| map(...)` | 106ms | 41ms | 152ms | 89ms |
-| walk | `walk(if type == "string" then ascii_downcase else . end)` | 206ms | 98ms | 2.07s | 682ms |
-| JSONL select | `select(.age > 85) \| .id` | 48ms | 11ms | 60ms | 47ms |
-| deep round trip | `map(tojson \| fromjson)` on 1,000-deep trees | 290ms | 71ms | 231ms | 107ms |
-| startup | `-n 1` | 1.5ms | 2.1ms | 2.0ms | 1.8ms |
+| parse (`length`) | `length` | 73ms | 9.0ms | 83.9ms | 46.5ms |
+| compact | `-c .` | 102ms | 23.3ms | 158ms | 77.0ms |
+| sort keys | `-S -c .` | 214ms | 24.0ms | 181ms | 81.1ms |
+| reduce into object | `reduce .[] as $r ({}; .[$r.addr.city] += 1)` | 119ms | 27.1ms | 138ms | 57.9ms |
+| tostring | `.[] \| .addr \| tostring` | 117ms | 12.5ms | 119ms | 58.9ms |
+| arithmetic | `map(.age * 2 + .score / 3 - 1)` | 97ms | 11.8ms | 110ms | 59.0ms |
+| group_by | `group_by(.addr.city) \| map(...)` | 106ms | 24.7ms | 132ms | 88.1ms |
+| walk | `walk(if type == "string" then ascii_downcase else . end)` | 206ms | 22.7ms | 1.89s | 692ms |
+| JSONL select | `select(.age > 60) \| .id` | 48ms | 9.3ms | 59.2ms | 48.3ms |
+| deep round trip | `map(tojson \| fromjson)` on 1,000-deep trees | 290ms | 34.9ms | 211ms | 109ms |
+| startup | `-n 1` | 1.5ms | 1.7ms | 1.6ms | 2.1ms |
 
-On the 150k-record JSONL file (55 MB), `select(.age > 85) | .id` takes 43ms
-against jaq's 346ms and jq's 433ms, at 128 MB peak memory (68 MB on one
-thread).
+On the 150k-record datasets (55 MB JSON/JSONL, 18 MB CSV):
+
+- JSONL `select(.age > 60) | .id`: **34.0ms** (vs jaq 342ms, jq 423ms) at 132 MB
+  RSS; `--line-stream` runs single-threaded in **89.4ms** at **14 MB** RSS.
+- JSON array `[.[] | select(.age > 50 and .active)] | length`: **44.8ms** at
+  97 MB RSS (vs jaq 586ms, jq 762ms / 454 MB).
+- JSON array `interpolation`: **58.3ms** at 136 MB RSS (vs jaq 785ms, jq 909ms
+  / 461 MB).
+- JSON array `length`: **42.5ms** at 67 MB RSS (vs jaq 417ms, jq 591ms /
+  452 MB).
+- CSV to JSON: **17.9ms** (vs jq 274ms, jaq 309ms).
 
 ## What makes it fast
 
 - **mimalloc.** The global allocator is mimalloc, which halves the time of
-  allocation-heavy work such as parsing and object construction. It costs
-  about 0.5 ms of startup, mostly committing its first memory arena.
-- **Parallel JSONL.** JSONL input over 4 MB is split into chunks of whole lines
-  that are parsed and evaluated on every core, with results written in input
-  order. It applies when the query treats each input on its own (no `input`,
-  `inputs`, `debug`, `-s`, or `-n`) and the output is JSON.
-- **Shared values.** Arrays and objects are reference-counted and copied only
-  when they are modified while shared. Passing a value through `.`, a variable,
-  or `reduce` costs a pointer copy, not a deep clone; so do update-assignments
-  like `.[$k] += 1` on a `reduce` accumulator.
-- **Cheap scopes.** Variables live in a persistent list and function bodies and
-  arguments are shared, so binding `$x` or calling a function copies pointers,
-  not scopes or syntax trees.
-- **In-place accumulation.** When `+` owns an unshared left operand, it extends
-  it in place. `reduce ... (. + [$i])` and string or object accumulation run in
-  linear time instead of quadratic.
-- **Direct parsing.** JSON is deserialized straight into `aq`'s value type, with
-  no intermediate tree. Decimals that a double prints back exactly are stored
-  as doubles; only the rest keep their source text.
-- **Streaming evaluation.** JSON and JSONL inputs are evaluated one value at a
-  time as they are parsed, and results are written as they are produced, so
-  memory stays flat on record streams.
+  allocation-heavy work such as parsing and object construction.
+- **Fast startup path.** Common CLI invocations (`-n`, `-c`, `-r`, `-S`, `-p`,
+  `-o`, positional files) bypass full `clap` parser construction, and small
+  non-recursive queries run directly on the main thread instead of spawning the
+  256 MiB worker stack.
+- **Multi-core parallelism across formats.**
+  - *JSONL, CSV, and TSV* over 2 MiB split on whole-record boundaries (using
+    quote-parity `memchr` scanning for CSV) and evaluate across every core in
+    exact input order.
+  - *Top-level JSON arrays* over 1 MiB split on depth-1 `,` boundaries with
+    SIMD `memchr` string skipping so `map(...)`, `.[] | ...`, `[.[] | ...] |
+    length`, and `walk(...)` parse and evaluate in parallel.
+  - *YAML* inputs over 1 MiB without anchors/aliases split on column-0 `- `
+    sequences and `---` document boundaries across cores.
+  - *Output serialization* parallelizes formatting of large top-level JSON and
+    YAML arrays across cores.
+- **Field-projected JSON parsing.** When a query on JSONL or a top-level JSON
+  array only reads a static set of top-level keys (such as `select(.age > 60) |
+  .id` or `map({id, name, city: .addr.city})`), `FastJsonParser` validates
+  unreferenced fields in place with zero allocations instead of constructing
+  unused subtrees.
+- **Compact values and inline keys.** `Value` is capped at 32 bytes, arrays and
+  objects are reference-counted (`Arc`) with copy-on-write mutation, and object
+  keys use inline `CompactString` (keys up to 24 bytes store no heap allocation)
+  hashed with `foldhash`.
+- **Direct parsers for every format.**
+  - *JSON:* Hand-rolled `FastJsonParser` with 256-byte LUT string scanning,
+    reusable scratch buffers, direct `CompactString` keys, and zero-alloc strict
+    RFC 8259 validation.
+  - *YAML:* Pure-Rust `#![forbid(unsafe_code)]` event parser (`granit-parser`)
+    streaming straight into `Value` with zero `unsafe-libyaml` dependency.
+  - *TOML:* Direct push-based `toml_parser` event decoder writing straight into
+    `Value` without an intermediate `DeTable`.
+  - *CSV / TSV:* Streaming `memchr` row parsers with zero intermediate row
+    allocation.
+- **Direct JSON and YAML serializers.** Output writes straight into reusable
+  `Vec<u8>` buffers with `itoa`, `zmij`, 256-byte escape LUTs, and scratch
+  key-sorting (`-S`) without cloning value trees or going through `serde`
+  formatters.
+- **Fused & streaming query fast paths.** Top-level JSON arrays stream one
+  element at a time for `length`, `first(.[] | ...)`, `limit(N; .[] | ...)`,
+  and `[.[] | ...] | length` (still validating the full JSON tail for strict
+  jq error compatibility); `[expr] | length` counts without materializing an
+  array; `[paths] | length` / `[paths(f)] | length` count directly without
+  allocating path arrays; and static `del(.a, .b)` mutates objects in one pass.
+- **Cheap scopes & in-place accumulation.** Variables live in a persistent list
+  and function bodies/arguments are shared, so bindings and calls copy pointers.
+  When `+` owns an unshared left operand, it extends in place so `reduce`
+  accumulators run in linear time.
 - **No teardown.** Inputs and results larger than 1 MB are left for the OS to
   reclaim at exit instead of being freed piece by piece.
 
-Object keys are hashed with foldhash rather than the standard library's
-SipHash. Calls in tail position run in the caller's loop instead of on a new
-stack frame, so `def f: if . == 0 then . else (. - 1 | f) end; 50000 | f` takes
-7 ms (jq 9 ms, jaq 12 ms). Other recursion costs about 3 KB of stack per level.
+Calls in tail position run in the caller's loop instead of on a new stack frame,
+so `def f: if . == 0 then . else (. - 1 | f) end; 50000 | f` takes ~7 ms (jq
+9 ms, jaq 12 ms). Other recursion costs about 3 KB of stack per level.
 
 ## jq's test corpus
 
 `scripts/jq_upstream_benchmark.py` times every harvested jq success case that
 both tools pass, one warmup and three measured runs each. Raw results are in
 [`benchmarks/jq-upstream-benchmark.md`](https://github.com/jpetrucciani/aq/blob/main/benchmarks/jq-upstream-benchmark.md)
-and the matching `.json` file.
+and the matching `.json` file (measured on `aq 0.2.0` before the `0.3.0` fast
+startup path).
 
 ```bash
 python3 scripts/jq_upstream_benchmark.py \

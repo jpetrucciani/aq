@@ -11,7 +11,7 @@ use std::sync::{mpsc, Condvar, Mutex};
 use std::thread;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::{CommandFactory, Parser, ValueEnum};
+use clap::{CommandFactory, Parser, ValueEnum, ValueHint};
 use clap_complete::{generate, Shell};
 use indexmap::IndexMap;
 #[cfg(feature = "starlark")]
@@ -32,17 +32,18 @@ use crate::format::{
 use crate::inplace::StagedWrite;
 use crate::query::{
     evaluate_with_bindings_and_context, evaluate_with_bindings_and_context_streaming,
-    parse_with_options, query_is_per_input, stream_events, validate_streaming_query,
-    EvaluationContext, ParseOptions, SourcedInput, StreamFailure,
+    parse_with_options, query_is_per_input, query_supports_top_level_json_array_streaming,
+    static_root_object_fields, stream_events, try_evaluate_top_level_json_array,
+    validate_streaming_query, EvaluationContext, ParseOptions, SourcedInput, StreamFailure,
 };
 #[cfg(feature = "starlark")]
 use crate::starlark::{
     aq_helper_completion_detail, evaluate_file, evaluate_inline,
     starlark_top_level_builtin_completion_detail, starlark_top_level_builtin_description,
     starlark_top_level_builtin_signature, StarlarkCapabilities, StarlarkContext,
-    StarlarkReplSession, StarlarkReplValue,
+    StarlarkReplSession, StarlarkReplValue, STARLARK_TOP_LEVEL_BUILTINS,
 };
-use crate::value::{parse_json_str, ObjectMap, Value};
+use crate::value::{parse_json_str, parse_json_str_projected, CompactString, ObjectMap, Value};
 
 const LONG_ABOUT: &str = "\
 Read JSON, JSONL, TOML, YAML, CSV, or TSV, evaluate a jq-style query or
@@ -51,6 +52,7 @@ const ENV_HELP: &str = "\
 Environment:
   AQ_FLAGS                  Shell-like default flags prepended before argv
   AQ_DETECT_CONFLICTS       warn-fallback, extension, or sniff
+  AQ_STARLARK_REPL_HISTORY  History file path for -P/--starlark-repl (empty disables)
   NO_COLOR                  Disable automatic syntax coloring on TTY output";
 const LONG_HELP_FOOTER: &str = "\
 Examples:
@@ -68,10 +70,11 @@ Examples:
 Environment:
   AQ_FLAGS                  Shell-like default flags prepended before argv
   AQ_DETECT_CONFLICTS       warn-fallback, extension, or sniff
+  AQ_STARLARK_REPL_HISTORY  History file path for -P/--starlark-repl (empty disables)
   NO_COLOR                  Disable automatic syntax coloring on TTY output";
 const CLI_WORKER_STACK_SIZE: usize = 256 * 1024 * 1024;
 
-#[derive(Debug, Parser)]
+#[derive(Debug, Default, Parser)]
 #[command(
     name = "aq",
     version,
@@ -95,6 +98,7 @@ pub struct Cli {
         short = 'f',
         long,
         value_name = "FILE",
+        value_hint = ValueHint::FilePath,
         help_heading = "Input",
         help = "Read the query from FILE, as jq does; EXPRESSION is then the first input file"
     )]
@@ -126,6 +130,7 @@ pub struct Cli {
     #[arg(
         short = 'C',
         long,
+        visible_alias = "color",
         overrides_with = "monochrome_output",
         help_heading = "Output",
         help = "Force colorized output"
@@ -198,7 +203,7 @@ pub struct Cli {
         value_parser = clap::value_parser!(i8).range(-1..=7),
         overrides_with = "tab",
         help_heading = "Output",
-        help = "Indent JSON output with this many spaces, use -1 for tabs"
+        help = "Indent JSON output with N spaces (-1..=7, default 2; -1 for tabs)"
     )]
     indent: Option<i8>,
     #[arg(
@@ -210,6 +215,7 @@ pub struct Cli {
     in_place: bool,
     #[arg(
         long,
+        visible_alias = "completions",
         value_name = "SHELL",
         value_enum,
         help_heading = "Advanced",
@@ -277,6 +283,7 @@ pub struct Cli {
         long,
         short = 'L',
         value_name = "DIR",
+        value_hint = ValueHint::DirPath,
         action = clap::ArgAction::Append,
         help_heading = "Advanced",
         help = "Add a directory to the jq-style module search path"
@@ -292,15 +299,17 @@ pub struct Cli {
         short = 'F',
         long,
         value_name = "FILE",
+        value_hint = ValueHint::FilePath,
         help_heading = "Starlark",
-        help = "Run a Starlark file by calling main(data)"
+        help = "Run a Starlark file by calling main(data); EXPRESSION is then the first input file"
     )]
     starlark_file: Option<PathBuf>,
     #[arg(
         short = 'P',
         long,
         help_heading = "Starlark",
-        help = "Start a persistent Starlark REPL with line editing, history, menu completion, Ctrl-C cancel, and Ctrl-D exit on a tty"
+        help = "Start a persistent Starlark REPL; EXPRESSION is then the first input file",
+        long_help = "Start a persistent Starlark REPL with line editing, history, menu completion, Ctrl-C cancel, and Ctrl-D exit on a tty; EXPRESSION is then the first input file"
     )]
     starlark_repl: bool,
     #[arg(
@@ -379,13 +388,14 @@ pub struct Cli {
         value_name = "POLICY",
         value_enum,
         help_heading = "Advanced",
-        help = "Choose how extension-vs-content format conflicts are resolved"
+        help = "Choose how extension-vs-content format conflicts are resolved (default warn-fallback, env AQ_DETECT_CONFLICTS)"
     )]
     detect_conflicts: Option<DetectConflictPolicy>,
     /// jq-style query to run, defaults to `.` when omitted.
-    #[arg(allow_hyphen_values = true)]
+    #[arg(allow_hyphen_values = true, value_hint = ValueHint::Other)]
     expression: Option<String>,
     /// Input files. Reads stdin when omitted. Use `-` to read stdin explicitly.
+    #[arg(value_hint = ValueHint::FilePath)]
     files: Vec<PathBuf>,
 }
 
@@ -512,20 +522,24 @@ pub fn run_cli() -> i32 {
             return 2;
         }
     };
-    let result = match thread::Builder::new()
-        .stack_size(CLI_WORKER_STACK_SIZE)
-        .spawn(move || run(cli))
-    {
-        Ok(handle) => match handle.join() {
-            Ok(result) => result,
-            Err(_) => {
-                eprintln!("aq worker thread panicked");
+    let result = if can_run_on_main_thread(&cli) {
+        run(cli)
+    } else {
+        match thread::Builder::new()
+            .stack_size(CLI_WORKER_STACK_SIZE)
+            .spawn(move || run(cli))
+        {
+            Ok(handle) => match handle.join() {
+                Ok(result) => result,
+                Err(_) => {
+                    eprintln!("aq worker thread panicked");
+                    return 1;
+                }
+            },
+            Err(error) => {
+                eprintln!("failed to spawn aq worker thread: {error}");
                 return 1;
             }
-        },
-        Err(error) => {
-            eprintln!("failed to spawn aq worker thread: {error}");
-            return 1;
         }
     };
     match result {
@@ -549,6 +563,79 @@ enum CliParseError {
     Env(String),
 }
 
+fn has_end_of_options_marker(args: &[OsString]) -> bool {
+    let mut i = 1;
+    while i < args.len() {
+        let Some(arg) = args[i].to_str() else {
+            i += 1;
+            continue;
+        };
+        if arg == "--" {
+            return true;
+        }
+        if matches!(arg, "--arg" | "--argjson" | "--rawfile" | "--slurpfile") {
+            i += 3;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-p" | "--input-format"
+                | "-f"
+                | "--from-file"
+                | "-o"
+                | "--output-format"
+                | "--tabular-coercion"
+                | "--indent"
+                | "--generate-completions"
+                | "--completions"
+                | "-L"
+                | "--library-path"
+                | "-F"
+                | "--starlark-file"
+                | "--detect-conflicts"
+        ) {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn suggest_similar_flag(unknown: &str) -> Option<String> {
+    let needle = unknown.strip_prefix("--")?;
+    let command = Cli::command();
+    let mut best: Option<(usize, String)> = None;
+    for arg in command.get_arguments() {
+        let candidates = arg
+            .get_long()
+            .into_iter()
+            .chain(arg.get_visible_aliases().into_iter().flatten());
+        for cand in candidates {
+            let dist = levenshtein(needle, cand);
+            if dist <= 2 && best.as_ref().is_none_or(|(d, _)| dist < *d) {
+                best = Some((dist, format!("--{cand}")));
+            }
+        }
+    }
+    best.map(|(_, flag)| flag)
+}
+
+fn levenshtein(a: &str, b: &str) -> usize {
+    let b_chars: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b_chars.len()).collect();
+    let mut curr = vec![0; b_chars.len() + 1];
+    for (i, ca) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in b_chars.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b_chars.len()]
+}
+
 fn parse_cli() -> Result<Cli, CliParseError> {
     let env_args = parse_aq_flags_env().map_err(CliParseError::Env)?;
     let argv = std::env::args_os().collect::<Vec<_>>();
@@ -560,7 +647,10 @@ fn parse_cli() -> Result<Cli, CliParseError> {
     );
     merged.extend(env_args.into_iter().map(OsString::from));
     merged.extend(argv.into_iter().skip(1));
-    let ended_options = merged.iter().any(|arg| arg == "--");
+    if let Some(cli) = try_parse_cli_fast(&merged) {
+        return Ok(cli);
+    }
+    let ended_options = has_end_of_options_marker(&merged);
     let cli = Cli::try_parse_from(merged).map_err(CliParseError::Clap)?;
     // The expression may start with `-`, as in jq's `-1 * 0`, but something
     // shaped like a flag is an unknown flag, not a program.
@@ -571,13 +661,148 @@ fn parse_cli() -> Result<Cli, CliParseError> {
                 .next()
                 .is_some_and(|next| next == '-' || next.is_ascii_alphabetic());
         if looks_like_flag && !ended_options {
-            return Err(CliParseError::Clap(Cli::command().error(
-                clap::error::ErrorKind::UnknownArgument,
-                format!("unexpected argument '{expression}' found"),
-            )));
+            let mut message = format!("unexpected argument '{expression}' found");
+            if let Some(suggestion) = suggest_similar_flag(expression) {
+                message.push_str(&format!(
+                    "\n\n  tip: a similar argument exists: '{suggestion}'"
+                ));
+            }
+            return Err(CliParseError::Clap(
+                Cli::command().error(clap::error::ErrorKind::UnknownArgument, message),
+            ));
         }
     }
     Ok(cli)
+}
+
+fn parse_format_fast(raw: &str, allow_table: bool) -> Option<Format> {
+    match raw {
+        "json" => Some(Format::Json),
+        "jsonl" | "ndjson" => Some(Format::Jsonl),
+        "toml" => Some(Format::Toml),
+        "yaml" | "yml" => Some(Format::Yaml),
+        "csv" => Some(Format::Csv),
+        "tsv" => Some(Format::Tsv),
+        "table" if allow_table => Some(Format::Table),
+        _ => None,
+    }
+}
+
+/// Fast-path parser for common short-flag CLI invocations, avoiding `clap`'s
+/// full command-graph construction on startup-sensitive runs. Returns `None`
+/// for anything complex so `clap` handles help, errors, and long options.
+fn try_parse_cli_fast(merged: &[OsString]) -> Option<Cli> {
+    let mut cli = Cli::default();
+    let mut i = 1;
+    while i < merged.len() {
+        let arg = merged[i].to_str()?;
+        if cli.expression.is_none() && arg.starts_with('-') {
+            if arg.len() < 2 || arg.starts_with("--") {
+                return None;
+            }
+            let bytes = &arg.as_bytes()[1..];
+            if !bytes[0].is_ascii_alphabetic() {
+                return None;
+            }
+            for (pos, &b) in bytes.iter().enumerate() {
+                let is_last = pos + 1 == bytes.len();
+                match b {
+                    b'c' => cli.compact = true,
+                    b'r' => cli.raw_output = true,
+                    b'n' => cli.null_input = true,
+                    b's' => cli.slurp = true,
+                    b'S' => cli.sort_keys = true,
+                    b'e' => cli.exit_status = true,
+                    b'a' => cli.ascii_output = true,
+                    b'R' => cli.raw_input = true,
+                    b'j' => cli.join_output = true,
+                    b'b' => cli.binary = true,
+                    b'C' => {
+                        cli.color_output = true;
+                        cli.monochrome_output = false;
+                    }
+                    b'M' => {
+                        cli.monochrome_output = true;
+                        cli.color_output = false;
+                    }
+                    b'p' if is_last => {
+                        i += 1;
+                        let val = merged.get(i)?.to_str()?;
+                        cli.input_format = Some(parse_format_fast(val, false)?);
+                    }
+                    b'o' if is_last => {
+                        i += 1;
+                        let val = merged.get(i)?.to_str()?;
+                        cli.output_format = Some(parse_format_fast(val, true)?);
+                    }
+                    _ => return None,
+                }
+            }
+        } else if cli.expression.is_none() {
+            cli.expression = Some(arg.to_string());
+        } else {
+            if arg.starts_with('-') && arg != "-" {
+                return None;
+            }
+            cli.files.push(PathBuf::from(arg));
+        }
+        i += 1;
+    }
+    Some(cli)
+}
+
+/// True when the invocation is guaranteed not to need a 256 MiB worker stack,
+/// avoiding OS thread creation and a second mimalloc heap on small runs.
+#[cfg(unix)]
+fn can_run_on_main_thread(cli: &Cli) -> bool {
+    if cli.starlark
+        || cli.starlark_file.is_some()
+        || cli.starlark_repl
+        || cli.from_file.is_some()
+        || !cli.library_path.is_empty()
+        || cli.generate_completions.is_some()
+        || !cli.slurpfile.is_empty()
+        || !cli.rawfile.is_empty()
+        || !cli.argjson.is_empty()
+    {
+        return false;
+    }
+    if let Some(expr) = cli.expression.as_deref() {
+        if expr.len() > 512
+            || expr.contains("def ")
+            || expr.contains("def\t")
+            || expr.contains("def\n")
+            || expr.contains("walk")
+            || expr.contains("recurse")
+            || expr.contains("..")
+            || expr.contains("while")
+            || expr.contains("until")
+            || expr.contains("repeat")
+            || expr.contains("fromjson")
+            || expr.contains("tojson")
+            || expr.contains("import")
+            || expr.contains("include")
+        {
+            return false;
+        }
+    }
+    if cli.null_input {
+        return true;
+    }
+    if cli.files.is_empty() {
+        return false;
+    }
+    cli.files.iter().all(|path| {
+        path.as_os_str() != "-"
+            && std::fs::metadata(path)
+                .map(|meta| meta.is_file() && meta.len() < 4096)
+                .unwrap_or(false)
+    })
+}
+
+#[cfg(not(unix))]
+fn can_run_on_main_thread(_cli: &Cli) -> bool {
+    false
 }
 
 fn parse_aq_flags_env() -> Result<Vec<String>, String> {
@@ -607,7 +832,7 @@ fn split_shell_like_words(input: &str) -> Result<Vec<String>, String> {
         match mode {
             QuoteMode::None => {
                 if escaped {
-                    current.push(unescape_shell_char(ch));
+                    current.push(ch);
                     escaped = false;
                     token_started = true;
                     continue;
@@ -684,7 +909,6 @@ fn unescape_shell_char(ch: char) -> char {
 }
 
 pub fn run(cli: Cli) -> Result<i32, AqError> {
-    let cli = resolve_from_file(cli)?;
     if let Some(shell) = cli.generate_completions {
         let mut command = Cli::command();
         let mut script = Vec::new();
@@ -694,6 +918,13 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
     }
 
     let starlark_mode = cli.starlark || cli.starlark_file.is_some() || cli.starlark_repl;
+    if starlark_mode && cli.from_file.is_some() {
+        return Err(AqError::message(
+            "cannot combine -f/--from-file with --starlark, --starlark-file, or --starlark-repl",
+        ));
+    }
+    let cli = resolve_from_file(cli)?;
+
     let starlark_entrypoints = usize::from(cli.starlark)
         + usize::from(cli.starlark_file.is_some())
         + usize::from(cli.starlark_repl);
@@ -704,7 +935,7 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
     }
     if cli.has_starlark_capability_flags() && !starlark_mode {
         return Err(AqError::message(
-            "starlark capability flags require --starlark or --starlark-file",
+            "starlark capability flags require --starlark, --starlark-file, or --starlark-repl",
         ));
     }
     if starlark_mode && cli.has_query_variable_flags() {
@@ -782,6 +1013,18 @@ pub fn run(cli: Cli) -> Result<i32, AqError> {
     }
 
     let reads_inputs = validate_streaming_query(&query).is_err();
+    if let Some(code) = try_run_top_level_json_array_fast(
+        &cli,
+        &expression,
+        &parse_options,
+        &query,
+        &query_bindings,
+        &input_files,
+        detect_conflicts,
+        reads_inputs,
+    )? {
+        return Ok(code);
+    }
     let readers = open_query_inputs(&cli, &input_files, detect_conflicts, reads_inputs)?;
     let input_formats: Vec<Format> = readers.iter().filter_map(DocumentReader::format).collect();
     let output_format = cli
@@ -883,8 +1126,8 @@ const STARLARK_REPL_FORMATS: &[(&str, &str)] = &[
 ];
 #[cfg(feature = "starlark")]
 const STARLARK_REPL_KEYWORDS: &[&str] = &[
-    "None", "True", "False", "and", "as", "def", "elif", "else", "for", "if", "in", "lambda",
-    "load", "not", "or", "return",
+    "None", "True", "False", "and", "as", "break", "continue", "def", "elif", "else", "for", "if",
+    "in", "lambda", "load", "not", "or", "pass", "return",
 ];
 #[cfg(feature = "starlark")]
 const STARLARK_REPL_CONSTANTS: &[(&str, &str, &str)] = &[
@@ -937,17 +1180,11 @@ fn starlark_repl_special_name_description(name: &str) -> Option<String> {
 fn starlark_repl_top_level_builtin_doc_value(name: &str) -> Option<StarlarkReplValue> {
     let signature = starlark_top_level_builtin_signature(name)?;
     let description = starlark_top_level_builtin_description(name)?;
-    let mut fields = IndexMap::default();
-    fields.insert("name".to_string(), Value::String(name.to_string()));
-    fields.insert("kind".to_string(), Value::String("builtin".to_string()));
-    fields.insert(
-        "signature".to_string(),
-        Value::String(signature.to_string()),
-    );
-    fields.insert(
-        "description".to_string(),
-        Value::String(description.to_string()),
-    );
+    let mut fields = ObjectMap::default();
+    fields.insert("name".into(), Value::String(name.to_string()));
+    fields.insert("kind".into(), Value::String("builtin".to_string()));
+    fields.insert("signature".into(), Value::String(signature.to_string()));
+    fields.insert("description".into(), Value::String(description.to_string()));
     Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
@@ -965,15 +1202,12 @@ fn starlark_repl_command_doc_value(name: &str) -> Option<StarlarkReplValue> {
         .iter()
         .find(|(command, _, _)| *command == name)
         .map(|(command, signature, description)| {
-            let mut fields = IndexMap::default();
-            fields.insert("name".to_string(), Value::String((*command).to_string()));
-            fields.insert("kind".to_string(), Value::String("command".to_string()));
+            let mut fields = ObjectMap::default();
+            fields.insert("name".into(), Value::String((*command).to_string()));
+            fields.insert("kind".into(), Value::String("command".to_string()));
+            fields.insert("signature".into(), Value::String((*signature).to_string()));
             fields.insert(
-                "signature".to_string(),
-                Value::String((*signature).to_string()),
-            );
-            fields.insert(
-                "description".to_string(),
+                "description".into(),
                 Value::String((*description).to_string()),
             );
             StarlarkReplValue::Aq(Value::object(fields))
@@ -983,16 +1217,10 @@ fn starlark_repl_command_doc_value(name: &str) -> Option<StarlarkReplValue> {
 #[cfg(feature = "starlark")]
 fn starlark_repl_capabilities_value(session: &StarlarkReplSession) -> StarlarkReplValue {
     let capabilities = session.capabilities();
-    let mut fields = IndexMap::default();
-    fields.insert(
-        "filesystem".to_string(),
-        Value::Bool(capabilities.filesystem),
-    );
-    fields.insert(
-        "environment".to_string(),
-        Value::Bool(capabilities.environment),
-    );
-    fields.insert("time".to_string(), Value::Bool(capabilities.time));
+    let mut fields = ObjectMap::default();
+    fields.insert("filesystem".into(), Value::Bool(capabilities.filesystem));
+    fields.insert("environment".into(), Value::Bool(capabilities.environment));
+    fields.insert("time".into(), Value::Bool(capabilities.time));
     StarlarkReplValue::Aq(Value::object(fields))
 }
 
@@ -1018,25 +1246,13 @@ fn starlark_repl_helper_doc_value(name: &str) -> Option<StarlarkReplValue> {
     let helper_name = name.strip_prefix("aq.").unwrap_or(name);
     let signature = crate::starlark::aq_helper_signature(helper_name)?;
     let description = crate::starlark::aq_helper_description(helper_name)?;
-    let mut fields = IndexMap::default();
-    fields.insert(
-        "name".to_string(),
-        Value::String(format!("aq.{helper_name}")),
-    );
-    fields.insert("kind".to_string(), Value::String("helper".to_string()));
-    fields.insert(
-        "signature".to_string(),
-        Value::String(signature.to_string()),
-    );
-    fields.insert(
-        "description".to_string(),
-        Value::String(description.to_string()),
-    );
+    let mut fields = ObjectMap::default();
+    fields.insert("name".into(), Value::String(format!("aq.{helper_name}")));
+    fields.insert("kind".into(), Value::String("helper".to_string()));
+    fields.insert("signature".into(), Value::String(signature.to_string()));
+    fields.insert("description".into(), Value::String(description.to_string()));
     if let Some(requirement) = starlark_repl_helper_requirement(helper_name) {
-        fields.insert(
-            "requires".to_string(),
-            Value::String(requirement.to_string()),
-        );
+        fields.insert("requires".into(), Value::String(requirement.to_string()));
     }
     Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
@@ -1049,10 +1265,10 @@ fn starlark_repl_special_name_doc_value(name: &str) -> Option<StarlarkReplValue>
         "None" | "True" | "False" => "literal",
         _ => "binding",
     };
-    let mut fields = IndexMap::default();
-    fields.insert("name".to_string(), Value::String(name.to_string()));
-    fields.insert("kind".to_string(), Value::String(kind.to_string()));
-    fields.insert("description".to_string(), Value::String(description));
+    let mut fields = ObjectMap::default();
+    fields.insert("name".into(), Value::String(name.to_string()));
+    fields.insert("kind".into(), Value::String(kind.to_string()));
+    fields.insert("description".into(), Value::String(description));
     Some(StarlarkReplValue::Aq(Value::object(fields)))
 }
 
@@ -1062,12 +1278,12 @@ fn starlark_repl_session_name_doc_value(
     name: &str,
 ) -> Option<StarlarkReplValue> {
     let type_name = session.name_type(name)?;
-    let mut fields = IndexMap::default();
-    fields.insert("name".to_string(), Value::String(name.to_string()));
-    fields.insert("kind".to_string(), Value::String("session".to_string()));
-    fields.insert("type".to_string(), Value::String(type_name));
+    let mut fields = ObjectMap::default();
+    fields.insert("name".into(), Value::String(name.to_string()));
+    fields.insert("kind".into(), Value::String("session".to_string()));
+    fields.insert("type".into(), Value::String(type_name));
     fields.insert(
-        "description".to_string(),
+        "description".into(),
         Value::String("session binding or function".to_string()),
     );
     Some(StarlarkReplValue::Aq(Value::object(fields)))
@@ -1094,7 +1310,7 @@ fn starlark_repl_data_summary(value: &Value) -> String {
         Value::Bytes(bytes) => format!("bytes[{}]", bytes.len()),
         Value::DateTime(_) => "datetime".to_string(),
         Value::Date(_) => "date".to_string(),
-        Value::Tagged { tag, .. } => format!("tagged:{tag}"),
+        Value::Tagged(tagged) => format!("tagged:{}", tagged.tag),
     }
 }
 
@@ -1107,7 +1323,7 @@ fn starlark_repl_banner_line(
     let caps = session.capabilities();
     let input_format = session.current_format_name().unwrap_or("none");
     format!(
-        "aq Starlark REPL, data={}, input={}, output={}, fs={}, env={}, time={}, :help commands, :aq helpers, :doc NAME, Ctrl-C cancel, Ctrl-D exit",
+        "aq Starlark REPL (data={}, input={}, output={}, fs={}, env={}, time={})\nType :help for commands, :aq for helpers, :doc NAME for docs (Ctrl-C cancel, Ctrl-D exit).",
         starlark_repl_data_summary(initial_data),
         input_format,
         output_format,
@@ -1122,11 +1338,11 @@ fn starlark_repl_constants_value() -> StarlarkReplValue {
     let values = STARLARK_REPL_CONSTANTS
         .iter()
         .map(|(name, kind, description)| {
-            let mut fields = IndexMap::default();
-            fields.insert("name".to_string(), Value::String((*name).to_string()));
-            fields.insert("kind".to_string(), Value::String((*kind).to_string()));
+            let mut fields = ObjectMap::default();
+            fields.insert("name".into(), Value::String((*name).to_string()));
+            fields.insert("kind".into(), Value::String((*kind).to_string()));
             fields.insert(
-                "description".to_string(),
+                "description".into(),
                 Value::String((*description).to_string()),
             );
             Value::object(fields)
@@ -1178,6 +1394,7 @@ impl AqStarlarkReplCompletion {
 #[derive(Debug, Default)]
 struct AqStarlarkReplCompletionState {
     base_dir: PathBuf,
+    allow_filesystem: bool,
     session_names: Vec<String>,
     aq_names: Vec<String>,
 }
@@ -1186,6 +1403,7 @@ struct AqStarlarkReplCompletionState {
 impl AqStarlarkReplCompletionState {
     fn refresh_from_session(&mut self, session: &StarlarkReplSession) {
         self.base_dir = session.base_dir().to_path_buf();
+        self.allow_filesystem = session.capabilities().filesystem;
         self.session_names = session.names();
         self.aq_names = session.aq_names().to_vec();
     }
@@ -1232,38 +1450,66 @@ impl AqStarlarkReplCompletionState {
 
     fn complete_command_line(&self, prefix: &str) -> (usize, Vec<AqStarlarkReplCompletion>) {
         let trimmed = prefix.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(":load") {
-            let args = rest.trim_start();
-            if !args.is_empty() || prefix.ends_with(":load ") {
-                let start = prefix.len().saturating_sub(args.len());
-                return (start, complete_path_candidates(&self.base_dir, args));
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix(":doc") {
-            let args = rest.trim_start();
-            if !args.is_empty() || prefix.ends_with(":doc ") {
-                let arg_offset = prefix.len().saturating_sub(args.len());
-                let (start, completions) = self.complete_starlark_line(args);
-                return (arg_offset + start, completions);
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix(":type") {
-            let args = rest.trim_start();
-            if !args.is_empty() || prefix.ends_with(":type ") {
-                let arg_offset = prefix.len().saturating_sub(args.len());
-                let (start, completions) = self.complete_starlark_line(args);
-                return (arg_offset + start, completions);
-            }
-        }
-        if let Some(rest) = trimmed.strip_prefix(":format") {
-            let args = rest.trim_start();
-            if !args.is_empty() || prefix.ends_with(":format ") {
-                let start = prefix.len().saturating_sub(args.len());
-                return (
-                    start,
+        if let Some(ws_pos) = trimmed.find(char::is_whitespace) {
+            let cmd = &trimmed[..ws_pos];
+            let after_cmd = &trimmed[ws_pos..];
+            let args = after_cmd.trim_start();
+            let arg_offset = prefix.len().saturating_sub(args.len());
+            return match cmd {
+                ":load" => {
+                    if !self.allow_filesystem {
+                        return (arg_offset, Vec::new());
+                    }
+                    (arg_offset, complete_path_candidates(&self.base_dir, args))
+                }
+                ":format" => (
+                    arg_offset,
                     complete_described_word_candidates(args, STARLARK_REPL_FORMATS, true),
-                );
-            }
+                ),
+                ":doc" => {
+                    if let Some(cmd_prefix) = args.strip_prefix(':') {
+                        let completions = STARLARK_REPL_COMMANDS
+                            .iter()
+                            .filter(|(command, _, _)| {
+                                command.trim_start_matches(':').starts_with(cmd_prefix)
+                            })
+                            .map(|(command, _, _)| {
+                                AqStarlarkReplCompletion::new(
+                                    *command,
+                                    *command,
+                                    starlark_repl_command_detail(command),
+                                    false,
+                                )
+                            })
+                            .collect::<Vec<_>>();
+                        return (arg_offset, completions);
+                    }
+                    let (start, completions) = self.complete_starlark_line(args);
+                    (arg_offset + start, completions)
+                }
+                ":type" | ":data" => {
+                    let (start, completions) = self.complete_starlark_line(args);
+                    (arg_offset + start, completions)
+                }
+                ":aq" => {
+                    let member_prefix = args.strip_prefix("aq.").unwrap_or(args);
+                    let completions = self
+                        .aq_names
+                        .iter()
+                        .filter(|name| name.starts_with(member_prefix))
+                        .map(|name| {
+                            AqStarlarkReplCompletion::new(
+                                name.clone(),
+                                format!("aq.{name}"),
+                                aq_helper_completion_detail(name),
+                                false,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    (arg_offset, completions)
+                }
+                _ => (arg_offset, Vec::new()),
+            };
         }
 
         let start = find_completion_start(prefix);
@@ -1324,10 +1570,10 @@ impl AqStarlarkReplCompletionState {
                     false,
                 )
             }))
-            .chain(["log"].into_iter().map(|name| {
+            .chain(STARLARK_TOP_LEVEL_BUILTINS.iter().map(|(name, _, _)| {
                 AqStarlarkReplCompletion::new(
-                    name,
-                    name,
+                    *name,
+                    *name,
                     starlark_top_level_builtin_completion_detail(name),
                     false,
                 )
@@ -1407,7 +1653,7 @@ impl Validator for AqStarlarkReplValidator {
         if line.trim_start().starts_with(':') {
             return ReedlineValidationResult::Complete;
         }
-        if repl_needs_more_input(line) {
+        if repl_needs_more_input_interactive(line) {
             ReedlineValidationResult::Incomplete
         } else {
             ReedlineValidationResult::Complete
@@ -1452,17 +1698,38 @@ fn starlark_repl_menu() -> ReedlineMenu {
 }
 
 #[cfg(feature = "starlark")]
-fn starlark_repl_history() -> Result<Option<Box<dyn reedline::History>>, AqError> {
-    let Some(path) = repl_history_path() else {
-        return Ok(None);
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|error| AqError::io(Some(parent.to_path_buf()), error))?;
+fn starlark_repl_history() -> Option<Box<dyn reedline::History>> {
+    let path = repl_history_path()?;
+    if path.as_os_str().is_empty() {
+        return None;
     }
-    let history = FileBackedHistory::with_file(STARLARK_REPL_HISTORY_SIZE, path)
-        .map_err(|error| AqError::message(format!("failed to configure repl history: {error}")))?;
-    Ok(Some(Box::new(history)))
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Err(error) = std::fs::create_dir_all(parent) {
+                eprintln!(
+                    "warning: repl history disabled ({}): {error}",
+                    path.display()
+                );
+                return None;
+            }
+        }
+    }
+    let history = match FileBackedHistory::with_file(STARLARK_REPL_HISTORY_SIZE, path.clone()) {
+        Ok(history) => history,
+        Err(error) => {
+            eprintln!(
+                "warning: repl history disabled ({}): {error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Some(Box::new(history))
 }
 
 fn validate_stream_output_format(cli: &Cli) -> Result<(), AqError> {
@@ -1473,10 +1740,10 @@ fn validate_stream_output_format(cli: &Cli) -> Result<(), AqError> {
     match format {
         Format::Json | Format::Jsonl | Format::Csv | Format::Tsv => Ok(()),
         Format::Toml | Format::Yaml => Err(AqError::message(format!(
-            "--line-stream does not support {format} output in this slice because it does not provide unambiguous per-result framing; rerun without --line-stream or choose json, jsonl, csv, or tsv"
+            "--line-stream does not support {format} output because it does not provide unambiguous per-result framing; rerun without --line-stream or choose json, jsonl, csv, or tsv"
         ))),
         Format::Table => Err(AqError::message(
-            "--line-stream does not support table output in this slice because it needs the full result set to size columns; rerun without --line-stream or choose json, jsonl, csv, or tsv",
+            "--line-stream does not support table output because it needs the full result set to size columns; rerun without --line-stream or choose json, jsonl, csv, or tsv",
         )),
     }
 }
@@ -1504,12 +1771,12 @@ fn run_starlark(
     }
     if cli.line_stream {
         return Err(AqError::message(
-            "--line-stream is not supported with --starlark in this slice",
+            "--line-stream is not supported with --starlark",
         ));
     }
     if cli.explain {
         return Err(AqError::message(
-            "--explain is not supported with --starlark in this slice",
+            "--explain is not supported with --starlark",
         ));
     }
 
@@ -1555,9 +1822,25 @@ fn run_starlark(
     let output_format = cli
         .output_format
         .unwrap_or_else(|| default_output_format(&input_formats));
-    let rendered = render(&results, output_format, cli.render_options())?;
-    let rendered = maybe_colorize_stdout(cli, output_format, rendered);
-    write_stdout(rendered.as_bytes())?;
+    let json_seq = cli.seq && matches!(output_format, Format::Json | Format::Jsonl);
+    if json_seq {
+        let mut out = Vec::new();
+        for value in &results {
+            out.push(0x1e);
+            let rendered = render(
+                std::slice::from_ref(value),
+                output_format,
+                cli.render_options(),
+            )?;
+            let rendered = maybe_colorize_stdout(cli, output_format, rendered);
+            out.extend_from_slice(rendered.as_bytes());
+        }
+        write_stdout(&out)?;
+    } else {
+        let rendered = render(&results, output_format, cli.render_options())?;
+        let rendered = maybe_colorize_stdout(cli, output_format, rendered);
+        write_stdout(rendered.as_bytes())?;
+    }
     Ok(exit_status_for_results(cli, &results))
 }
 
@@ -1626,6 +1909,9 @@ fn run_starlark_repl(
     if repl_input.stdin_consumed {
         let mut reader = BufReader::new(open_repl_input_tty()?);
         let mut prompt_writer = open_repl_output_tty()?;
+        let _ = prompt_writer.write_all(
+            b"note: stdin was piped into `data`; using basic line mode on tty (pass a file path for full line editing and Tab completion).\n",
+        );
         return run_starlark_repl_loop(
             cli,
             &mut session,
@@ -1742,7 +2028,7 @@ fn run_starlark_repl_editor_loop(
         ))))
         .with_menu(starlark_repl_menu())
         .with_edit_mode(starlark_repl_edit_mode());
-    if let Some(history) = starlark_repl_history()? {
+    if let Some(history) = starlark_repl_history() {
         editor = editor.with_history(history);
     }
 
@@ -1766,13 +2052,13 @@ fn run_starlark_repl_editor_loop(
         {
             Signal::Success(line) => {
                 let line = line.trim_end();
-                if line.is_empty() {
+                if line.trim().is_empty() {
                     continue;
                 }
-                if line.starts_with(':') {
+                if line.trim_start().starts_with(':') {
                     match handle_starlark_repl_command(
                         cli,
-                        line,
+                        line.trim_start(),
                         session,
                         initial_data,
                         &mut output_format,
@@ -1859,10 +2145,10 @@ fn run_starlark_repl_loop<R: BufRead, W: Write>(
         }
 
         let line = line.trim_end_matches(['\n', '\r']);
-        if buffer.is_empty() && line.starts_with(':') {
+        if buffer.is_empty() && line.trim_start().starts_with(':') {
             match handle_starlark_repl_command(
                 cli,
-                line,
+                line.trim_start(),
                 session,
                 initial_data,
                 &mut output_format,
@@ -1923,10 +2209,13 @@ fn handle_starlark_repl_command<W: Write>(
     match command {
         ":quit" | ":exit" => Ok(true),
         ":help" => {
+            let mut text = String::new();
+            for (_, signature, description) in STARLARK_REPL_COMMANDS {
+                use std::fmt::Write as _;
+                let _ = writeln!(text, "{signature:<18}{description}");
+            }
             prompt_writer
-                .write_all(
-                    b":help             show repl commands\n:quit             exit the repl\n:exit             exit the repl\n:data [EXPR]      print current data or evaluate EXPR and replace it\n:type EXPR        evaluate EXPR and print its Starlark type\n:doc NAME         show a signature and summary for NAME\n:constants        print well-known repl constants and literals\n:capabilities     print enabled Starlark capabilities\n:globals          print current top-level names\n:aq [PREFIX]      print aq helper names, optionally filtered by prefix\n:load PATH        evaluate a starlark file inside the current session\n:format [FORMAT]  print or change the repl output format\n:pwd              print the current base directory\n:reset            restore the original session data and bindings\n",
-                )
+                .write_all(text.as_bytes())
                 .map_err(|error| AqError::io(None, error))?;
             Ok(false)
         }
@@ -1994,10 +2283,11 @@ fn handle_starlark_repl_command<W: Write>(
             Ok(false)
         }
         ":aq" => {
+            let prefix = args.map(|raw| raw.strip_prefix("aq.").unwrap_or(raw));
             let names = session
                 .aq_names()
                 .iter()
-                .filter(|name| args.is_none_or(|prefix| name.starts_with(prefix)))
+                .filter(|name| prefix.is_none_or(|p| name.starts_with(p)))
                 .map(|name| Value::String(format!("aq.{name}")))
                 .collect::<Vec<_>>();
             write_starlark_repl_result(
@@ -2152,21 +2442,21 @@ fn complete_path_candidates(base_dir: &Path, raw_prefix: &str) -> Vec<AqStarlark
 
 #[cfg(feature = "starlark")]
 fn split_path_prefix(prefix: &str) -> (PathBuf, &str) {
-    let path = Path::new(prefix);
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => (
-            parent.to_path_buf(),
-            path.file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default(),
-        ),
-        _ => (PathBuf::new(), prefix),
+    if let Some(sep_idx) = prefix.rfind(['/', '\\']) {
+        let dir_part = &prefix[..=sep_idx];
+        let file_part = &prefix[sep_idx + 1..];
+        (PathBuf::from(dir_part), file_part)
+    } else {
+        (PathBuf::new(), prefix)
     }
 }
 
 #[cfg(feature = "starlark")]
 fn repl_history_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("AQ_STARLARK_REPL_HISTORY") {
+        if path.is_empty() {
+            return None;
+        }
         return Some(PathBuf::from(path));
     }
     if let Some(path) = std::env::var_os("XDG_STATE_HOME") {
@@ -2265,43 +2555,73 @@ fn open_repl_output_tty() -> Result<std::fs::File, AqError> {
 }
 
 #[cfg(feature = "starlark")]
-fn repl_needs_more_input(source: &str) -> bool {
+fn repl_has_unclosed_delimiters_or_string(source: &str) -> bool {
     let mut stack = Vec::new();
-    let mut in_string = None;
-    let mut escaped = false;
-    let mut chars = source.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(quote) = in_string {
-            if escaped {
-                escaped = false;
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut in_string: Option<(u8, bool)> = None; // (quote_byte, is_triple)
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some((quote, is_triple)) = in_string {
+            if b == b'\\' {
+                i += 2;
                 continue;
             }
-            match ch {
-                '\\' => escaped = true,
-                value if value == quote => in_string = None,
-                _ => {}
+            if is_triple {
+                if b == quote
+                    && bytes.get(i + 1) == Some(&quote)
+                    && bytes.get(i + 2) == Some(&quote)
+                {
+                    let mut run = 3;
+                    while bytes.get(i + run) == Some(&quote) && run < 5 {
+                        run += 1;
+                    }
+                    in_string = None;
+                    i += run;
+                    continue;
+                }
+            } else if b == quote {
+                in_string = None;
+                i += 1;
+                continue;
             }
+            i += 1;
             continue;
         }
 
-        match ch {
-            '\'' | '"' => in_string = Some(ch),
-            '#' => {
-                for next in chars.by_ref() {
-                    if next == '\n' {
-                        break;
-                    }
+        match b {
+            b'\'' | b'"' => {
+                if bytes.get(i + 1) == Some(&b) && bytes.get(i + 2) == Some(&b) {
+                    in_string = Some((b, true));
+                    i += 3;
+                } else {
+                    in_string = Some((b, false));
+                    i += 1;
                 }
             }
-            '(' | '[' | '{' => stack.push(ch),
-            ')' | ']' | '}' => {
-                let _ = stack.pop();
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
             }
-            _ => {}
+            b'(' | b'[' | b'{' => {
+                stack.push(b);
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                let _ = stack.pop();
+                i += 1;
+            }
+            _ => i += 1,
         }
     }
 
-    if in_string.is_some() || !stack.is_empty() {
+    in_string.is_some() || !stack.is_empty()
+}
+
+#[cfg(feature = "starlark")]
+fn repl_needs_more_input(source: &str) -> bool {
+    if repl_has_unclosed_delimiters_or_string(source) {
         return true;
     }
 
@@ -2310,6 +2630,26 @@ fn repl_needs_more_input(source: &str) -> bool {
         .rev()
         .find(|line| !line.trim().is_empty())
         .is_some_and(|line| line.trim_end().ends_with(':'))
+}
+
+#[cfg(feature = "starlark")]
+fn repl_needs_more_input_interactive(source: &str) -> bool {
+    if repl_has_unclosed_delimiters_or_string(source) {
+        return true;
+    }
+
+    let first_non_empty = source.lines().find(|line| !line.trim().is_empty());
+    let is_block = first_non_empty.is_some_and(|line| line.trim_end().ends_with(':'));
+    if !is_block {
+        return false;
+    }
+    // In interactive mode, keep multi-statement blocks (e.g. `def f(x):`) open
+    // until the user submits a trailing blank line.
+    if source.ends_with("\n\n") || source.ends_with("\r\n\r\n") {
+        return false;
+    }
+    let last_line = source.lines().last().unwrap_or("");
+    !last_line.trim().is_empty() || source.lines().filter(|l| !l.trim().is_empty()).count() <= 1
 }
 
 #[cfg(feature = "starlark")]
@@ -2401,15 +2741,15 @@ fn build_query_bindings(
     };
 
     let named_bindings = bindings.clone();
-    let mut args = IndexMap::default();
-    args.insert("named".to_string(), Value::object(named_bindings));
-    args.insert("positional".to_string(), Value::array(positional));
-    bindings.insert("ARGS".to_string(), Value::object(args));
+    let mut args = ObjectMap::default();
+    args.insert("named".into(), Value::object(named_bindings));
+    args.insert("positional".into(), Value::array(positional));
+    bindings.insert("ARGS".into(), Value::object(args));
 
     Ok(bindings)
 }
 
-fn parse_query_binding_name(raw: &str) -> Result<String, AqError> {
+fn parse_query_binding_name(raw: &str) -> Result<CompactString, AqError> {
     let mut chars = raw.chars();
     let Some(first) = chars.next() else {
         return Err(AqError::message("query variable names cannot be empty"));
@@ -2424,7 +2764,7 @@ fn parse_query_binding_name(raw: &str) -> Result<String, AqError> {
             "invalid query variable name `{raw}`"
         )));
     }
-    Ok(raw.to_string())
+    Ok(CompactString::new(raw))
 }
 
 fn is_query_identifier_start(value: char) -> bool {
@@ -2462,13 +2802,11 @@ fn validate_in_place_mode(cli: &Cli, input_files: &[PathBuf]) -> Result<(), AqEr
         ));
     }
     if cli.raw_input {
-        return Err(AqError::message(
-            "--in-place does not support --raw-input in this slice",
-        ));
+        return Err(AqError::message("--in-place does not support --raw-input"));
     }
     if cli.uses_raw_output() {
         return Err(AqError::message(
-            "--in-place does not support --raw-output, --raw-output0, or --join-output in this slice",
+            "--in-place does not support --raw-output, --raw-output0, or --join-output",
         ));
     }
     Ok(())
@@ -2650,6 +2988,96 @@ fn resolve_from_file(mut cli: Cli) -> Result<Cli, AqError> {
 /// as they are evaluated.
 const RETAIN_INPUT_BYTES: usize = 1024 * 1024;
 
+/// Fast path for single-file strict JSON array queries (`length`,
+/// `first(.[] | ...)`, `limit(N; .[] | ...)`, `[.[] | ...] | length`) that can
+/// stream or skip elements without building the whole array in memory.
+/// Returns `Ok(None)` to fall back to the general reader path.
+#[allow(clippy::too_many_arguments)]
+fn try_run_top_level_json_array_fast(
+    cli: &Cli,
+    expression: &str,
+    parse_options: &ParseOptions,
+    query: &crate::query::Query,
+    bindings: &ObjectMap,
+    input_files: &[PathBuf],
+    detect_conflicts: DetectConflictPolicy,
+    reads_inputs: bool,
+) -> Result<Option<i32>, AqError> {
+    if cli.null_input
+        || cli.slurp
+        || cli.stream
+        || cli.raw_input
+        || cli.in_place
+        || reads_inputs
+        || input_files.len() != 1
+        || input_files[0].as_os_str() == "-"
+        || !query_supports_top_level_json_array_streaming(query)
+    {
+        return Ok(None);
+    }
+    let path = &input_files[0];
+    let is_json = match cli.input_format {
+        Some(Format::Json) => true,
+        Some(_) => false,
+        None => {
+            detect_conflicts != DetectConflictPolicy::Sniff
+                && detect_format_from_path(path) == Some(Format::Json)
+        }
+    };
+    if !is_json {
+        return Ok(None);
+    }
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return Ok(None),
+    };
+    let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes);
+    let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
+    if first != Some(b'[') {
+        return Ok(None);
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return Ok(None);
+    };
+    let context = EvaluationContext::default();
+    let Some(evaluated) = try_evaluate_top_level_json_array(
+        expression,
+        parse_options,
+        query,
+        text,
+        bindings,
+        &context,
+    ) else {
+        return Ok(None);
+    };
+    let output_format = cli.output_format.unwrap_or(Format::Json);
+    let mut output = ResultWriter::new(cli, output_format);
+    let write_result = match evaluated {
+        Ok(values) => {
+            output.last_input_failed = Some(false);
+            let mut res = Ok(());
+            for value in values {
+                if let Err(err) = output.write(value) {
+                    res = Err(err);
+                    break;
+                }
+            }
+            res
+        }
+        Err(error) if error.is_uncatchable() => Err(error),
+        Err(error) => {
+            output.last_input_failed = Some(true);
+            Err(error)
+        }
+    };
+    let code = output.exit_status();
+    let succeeded = write_result.is_ok() && output.last_input_failed != Some(true);
+    let finished = output.finish(succeeded);
+    write_result?;
+    finished?;
+    Ok(Some(code))
+}
+
 /// Evaluates the query against each input as it is read, writing results as
 /// they are produced, the way jq does.
 fn evaluate_inputs(
@@ -2659,15 +3087,31 @@ fn evaluate_inputs(
     cli: &Cli,
     output: &mut ResultWriter<'_>,
 ) -> Result<(), AqError> {
-    let documents = readers.into_iter().flat_map(|reader| {
+    let retained_large_inputs = std::rc::Rc::new(std::cell::Cell::new(0usize));
+    let projected_keys: Option<std::rc::Rc<Vec<String>>> =
+        if !cli.slurp && !cli.stream && !cli.raw_input && !cli.null_input {
+            static_root_object_fields(query)
+                .map(|ks| std::rc::Rc::new(ks.into_iter().map(str::to_owned).collect()))
+        } else {
+            None
+        };
+    let documents = readers.into_iter().flat_map(move |mut reader| {
         let source = reader.source().map(str::to_string);
-        reader.map(move |document| {
-            document.map(|(value, source_len)| {
-                if source_len >= RETAIN_INPUT_BYTES {
-                    retain_until_exit(&value);
-                }
-                (value, source.clone())
-            })
+        let retained = std::rc::Rc::clone(&retained_large_inputs);
+        let keys = projected_keys.clone();
+        std::iter::from_fn(move || {
+            reader
+                .next_projected(keys.as_deref().map(Vec::as_slice))
+                .map(|document| {
+                    document.map(|(value, source_len)| {
+                        let count = retained.get();
+                        if source_len >= RETAIN_INPUT_BYTES && count < 8 {
+                            retain_until_exit(&value);
+                            retained.set(count + 1);
+                        }
+                        (value, source.clone())
+                    })
+                })
         })
     });
     // jq's `--stream`: each input becomes its `[path, leaf]` events.
@@ -2733,12 +3177,12 @@ fn evaluate_input(
 
 /// JSONL input at least this large is evaluated on several threads when the
 /// query treats each input on its own.
-const PARALLEL_MIN_BYTES: usize = 4 * 1024 * 1024;
-/// About how much JSONL each worker takes at a time.
+const PARALLEL_MIN_BYTES: usize = 2 * 1024 * 1024;
+/// About how much input each worker takes at a time.
 const PARALLEL_CHUNK_BYTES: usize = 512 * 1024;
 
 /// How many threads to evaluate the inputs on, or `None` to evaluate them in
-/// order on this one. Only JSONL streams into JSON output qualify, and only
+/// order on this one. JSONL, CSV, and TSV streams into JSON output qualify,
 /// when no result depends on another input or on stderr ordering.
 fn parallel_workers(
     cli: &Cli,
@@ -2749,7 +3193,7 @@ fn parallel_workers(
     if cli.slurp || cli.null_input || !matches!(format, Format::Json | Format::Jsonl) {
         return None;
     }
-    if readers.is_empty() || !readers.iter().all(DocumentReader::is_jsonl) {
+    if readers.is_empty() || !readers.iter().all(DocumentReader::is_parallel_splittable) {
         return None;
     }
     let total: usize = readers.iter().map(DocumentReader::remaining_len).sum();
@@ -2847,7 +3291,7 @@ fn evaluate_inputs_parallel(
 ) -> Result<(), AqError> {
     let chunks: Vec<DocumentReader> = readers
         .into_iter()
-        .flat_map(|reader| reader.split_jsonl(PARALLEL_CHUNK_BYTES))
+        .flat_map(|reader| reader.split_parallel(PARALLEL_CHUNK_BYTES))
         .collect();
     let chunk_count = chunks.len();
     let workers = workers.min(chunk_count);
@@ -2870,8 +3314,26 @@ fn evaluate_inputs_parallel(
                 thread::Builder::new()
                     .stack_size(CLI_WORKER_STACK_SIZE)
                     .spawn_scoped(scope, move || {
+                        struct StopOnPanic<'q>(&'q ChunkQueue);
+                        impl Drop for StopOnPanic<'_> {
+                            fn drop(&mut self) {
+                                if std::thread::panicking() {
+                                    self.0.stop();
+                                }
+                            }
+                        }
+                        let _panic_guard = StopOnPanic(queue);
+                        let parsed = parse_with_options(query.expression, query.parse_options);
                         while let Some((index, reader)) = queue.take() {
-                            if sender.send((index, evaluate_chunk(query, reader))).is_err() {
+                            let output = match &parsed {
+                                Ok(parsed) => evaluate_chunk_parsed(query, parsed, reader),
+                                Err(error) => ChunkOutput {
+                                    rendered: ResultWriter::buffered(query.cli, query.format)
+                                        .into_chunk(),
+                                    result: Err(AqError::message(error.to_string())),
+                                },
+                            };
+                            if sender.send((index, output)).is_err() {
                                 break;
                             }
                         }
@@ -2903,17 +3365,13 @@ fn evaluate_inputs_parallel(
     })
 }
 
-fn evaluate_chunk(query: &ParallelQuery<'_>, reader: DocumentReader) -> ChunkOutput {
+fn evaluate_chunk_parsed(
+    query: &ParallelQuery<'_>,
+    parsed: &crate::query::Query,
+    reader: DocumentReader,
+) -> ChunkOutput {
     let mut writer = ResultWriter::buffered(query.cli, query.format);
-    let result = parse_with_options(query.expression, query.parse_options).and_then(|parsed| {
-        evaluate_inputs(
-            &parsed,
-            query.bindings,
-            vec![reader],
-            query.cli,
-            &mut writer,
-        )
-    });
+    let result = evaluate_inputs(parsed, query.bindings, vec![reader], query.cli, &mut writer);
     ChunkOutput {
         rendered: writer.into_chunk(),
         result,
@@ -2926,6 +3384,7 @@ struct ResultWriter<'a> {
     cli: &'a Cli,
     format: Format,
     options: RenderOptions,
+    use_color: bool,
     buffer: Vec<u8>,
     collected: Option<Vec<Value>>,
     wrote_any: bool,
@@ -2946,6 +3405,7 @@ impl<'a> ResultWriter<'a> {
             cli,
             format,
             options: cli.render_options(),
+            use_color: cli.use_color(),
             buffer: Vec::with_capacity(Self::FLUSH_BYTES),
             collected: matches!(format, Format::Toml | Format::Table).then(Vec::new),
             wrote_any: false,
@@ -3022,6 +3482,7 @@ impl<'a> ResultWriter<'a> {
             _ => 0,
         };
         if let Some(collected) = &mut self.collected {
+            self.wrote_any = true;
             collected.push(value);
             return Ok(());
         }
@@ -3034,12 +3495,23 @@ impl<'a> ResultWriter<'a> {
         if self.cli.seq && json_output && !raw_string {
             self.buffer.push(0x1e);
         }
-        let plain_json = json_output && !self.cli.use_color() && !self.options.raw_output;
+        let plain_json = json_output && !self.use_color && !self.options.raw_output;
         let ascii_raw_string = self.options.raw_output
             && self.options.ascii_output
             && json_output
             && matches!(value.untagged(), Value::String(_));
-        if ascii_raw_string {
+        if raw_string && json_output {
+            if let Value::String(text) = value.untagged() {
+                if self.options.terminator.as_bytes() == b"\0" && text.as_bytes().contains(&0) {
+                    return Err(AqError::message(
+                        "Cannot dump a string containing NUL with --raw-output0 option",
+                    ));
+                }
+                self.buffer.extend_from_slice(text.as_bytes());
+                self.buffer
+                    .extend_from_slice(self.options.terminator.as_bytes());
+            }
+        } else if ascii_raw_string {
             let options = RenderOptions {
                 raw_output: false,
                 compact: true,
@@ -3052,12 +3524,28 @@ impl<'a> ResultWriter<'a> {
         } else if plain_json {
             let compact = self.format == Format::Jsonl;
             append_json_line(&mut self.buffer, &value, self.options, compact)?;
+        } else if self.options.raw_output
+            && json_output
+            && !self.use_color
+            && !matches!(value.untagged(), Value::DateTime(_) | Value::Date(_))
+        {
+            let compact = self.format == Format::Jsonl;
+            append_json_line(&mut self.buffer, &value, self.options, compact)?;
+            if self.options.terminator.as_bytes() != b"\n" {
+                self.buffer.pop();
+                self.buffer
+                    .extend_from_slice(self.options.terminator.as_bytes());
+            }
         } else {
             if self.format == Format::Yaml && !self.options.raw_output && self.wrote_any {
                 self.buffer.extend_from_slice(b"---\n");
             }
             let rendered = render(std::slice::from_ref(&value), self.format, self.options)?;
-            let rendered = maybe_colorize_stdout(self.cli, self.format, rendered);
+            let rendered = if self.use_color {
+                colorize(&rendered, self.format)
+            } else {
+                rendered
+            };
             self.buffer.extend_from_slice(rendered.as_bytes());
         }
         self.wrote_any = true;
@@ -3241,7 +3729,7 @@ fn run_streaming(
 
     if cli.null_input {
         return Err(AqError::message(
-            "--line-stream does not support --null-input in this slice because stream mode requires line-oriented input; rerun without --line-stream",
+            "--line-stream does not support --null-input because stream mode requires line-oriented input; rerun without --line-stream",
         ));
     }
 
@@ -3249,7 +3737,7 @@ fn run_streaming(
     let mut stdout = std::io::stdout();
     if input_files.is_empty() {
         let stdin = std::io::stdin();
-        let reader = BufReader::new(stdin.lock());
+        let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
         stream_reader(
             reader,
             None,
@@ -3272,7 +3760,7 @@ fn run_streaming(
             }
             stdin_consumed = true;
             let stdin = std::io::stdin();
-            let reader = BufReader::new(stdin.lock());
+            let reader = BufReader::with_capacity(64 * 1024, stdin.lock());
             stream_reader(
                 reader,
                 None,
@@ -3287,7 +3775,7 @@ fn run_streaming(
 
         let handle =
             std::fs::File::open(file).map_err(|error| AqError::io(Some(file.clone()), error))?;
-        let reader = BufReader::new(handle);
+        let reader = BufReader::with_capacity(64 * 1024, handle);
         stream_reader(
             reader,
             Some(file.as_path()),
@@ -3347,28 +3835,63 @@ fn stream_reader<R: BufRead>(
     let output_format = cli
         .output_format
         .unwrap_or_else(|| default_stream_output_format(cli, input_format));
+    let projected_fields = if cli.raw_input {
+        None
+    } else {
+        static_root_object_fields(query)
+    };
     let plan = StreamPlan {
-        cli,
         query,
         bindings,
         output_format,
         render_options: cli.render_options(),
+        use_color: cli.use_color(),
+        unbuffered: cli.unbuffered,
+        seq: cli.seq,
+        projected_fields,
     };
+    let context = EvaluationContext::empty();
+    let mut out_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
     for (line_number, line) in buffered_lines {
-        stream_line(&line, path, line_number, input_format, &plan, stdout)?;
+        stream_line(
+            &line,
+            path,
+            line_number,
+            input_format,
+            &plan,
+            &context,
+            &mut out_buf,
+            stdout,
+        )?;
     }
 
+    let mut line = String::new();
     loop {
-        let mut line = String::new();
+        line.clear();
         let bytes = reader
             .read_line(&mut line)
             .map_err(|error| AqError::io(path.map(|path| path.to_path_buf()), error))?;
         if bytes == 0 {
             break;
         }
-        stream_line(&line, path, next_line_number, input_format, &plan, stdout)?;
+        stream_line(
+            &line,
+            path,
+            next_line_number,
+            input_format,
+            &plan,
+            &context,
+            &mut out_buf,
+            stdout,
+        )?;
         next_line_number += 1;
+    }
+
+    if !out_buf.is_empty() {
+        stdout
+            .write_all(&out_buf)
+            .map_err(|error| AqError::io(None, error))?;
     }
 
     Ok(())
@@ -3419,7 +3942,7 @@ fn unsupported_stream_input_message(
         }
         Format::Toml | Format::Yaml => {
             message.push_str(&format!(
-                "; rerun without --line-stream for document-at-a-time evaluation because {detected} input is document-oriented in this slice"
+                "; rerun without --line-stream for document-at-a-time evaluation because {detected} input is document-oriented"
             ));
         }
         Format::Csv | Format::Tsv => {
@@ -3456,76 +3979,137 @@ fn default_stream_output_format(cli: &Cli, input_format: Format) -> Format {
 }
 
 struct StreamPlan<'a> {
-    cli: &'a Cli,
     query: &'a crate::query::Query,
     bindings: &'a ObjectMap,
     output_format: Format,
     render_options: RenderOptions,
+    use_color: bool,
+    unbuffered: bool,
+    seq: bool,
+    projected_fields: Option<Vec<&'a str>>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_line(
     line: &str,
     path: Option<&std::path::Path>,
     line_number: usize,
     input_format: Format,
     plan: &StreamPlan<'_>,
+    context: &EvaluationContext,
+    out_buf: &mut Vec<u8>,
     stdout: &mut dyn Write,
 ) -> Result<(), AqError> {
     let trimmed = line.trim_end_matches(['\n', '\r']);
-    let value =
-        match input_format {
-            Format::Jsonl => {
-                if trimmed.trim().is_empty() {
-                    return Ok(());
-                }
-                parse_json_str(trimmed).map_err(|error| AqError::ParseInput {
-                    format: "jsonl",
-                    message: stream_jsonl_parse_location(path, line_number, &error),
-                })?
+    let value = match input_format {
+        Format::Jsonl => {
+            if trimmed.trim().is_empty() {
+                return Ok(());
             }
-            Format::Json => Value::String(trimmed.to_string()),
-            Format::Toml => {
-                return Err(AqError::message(
-                    "--line-stream does not support toml input in this slice",
-                ))
-            }
-            Format::Yaml => {
-                return Err(AqError::message(
-                    "--line-stream does not support yaml input in this slice",
-                ))
-            }
-            Format::Csv => {
-                return Err(AqError::message(
-                    "--line-stream does not support csv input in this slice",
-                ))
-            }
-            Format::Tsv => {
-                return Err(AqError::message(
-                    "--line-stream does not support tsv input in this slice",
-                ))
-            }
-            Format::Table => return Err(AqError::message(
+            let parsed = match plan.projected_fields.as_deref() {
+                Some(keys) => parse_json_str_projected(trimmed, keys),
+                None => parse_json_str(trimmed),
+            };
+            parsed.map_err(|error| AqError::ParseInput {
+                format: "jsonl",
+                message: stream_jsonl_parse_location(path, line_number, &error),
+            })?
+        }
+        Format::Json => Value::String(trimmed.to_string()),
+        Format::Toml => {
+            return Err(AqError::message(
+                "--line-stream does not support toml input",
+            ))
+        }
+        Format::Yaml => {
+            return Err(AqError::message(
+                "--line-stream does not support yaml input",
+            ))
+        }
+        Format::Csv => return Err(AqError::message("--line-stream does not support csv input")),
+        Format::Tsv => return Err(AqError::message("--line-stream does not support tsv input")),
+        Format::Table => {
+            return Err(AqError::message(
                 "--line-stream does not support table input because table is an output-only format",
-            )),
-        };
+            ))
+        }
+    };
 
-    let results = evaluate_with_bindings_and_context(
-        plan.query,
-        &value,
-        plan.bindings,
-        &EvaluationContext::empty(),
-    )?
-    .into_vec();
-    let rendered = render(&results, plan.output_format, plan.render_options).map_err(|error| {
-        AqError::message(format!(
-            "stream result at {}: {error}",
-            stream_record_location(path, line_number)
-        ))
-    })?;
-    let rendered = maybe_colorize_stdout(plan.cli, plan.output_format, rendered);
-    stdout
-        .write_all(rendered.as_bytes())
-        .map_err(|error| AqError::io(None, error))?;
+    let json_output = matches!(plan.output_format, Format::Json | Format::Jsonl);
+    let fast_json = json_output && !plan.use_color && !plan.render_options.raw_output;
+    if fast_json {
+        let compact = plan.output_format == Format::Jsonl;
+        let eval_res = evaluate_with_bindings_and_context_streaming(
+            plan.query,
+            value,
+            plan.bindings,
+            context,
+            &mut |result| {
+                if plan.seq {
+                    out_buf.push(0x1e);
+                }
+                append_json_line(out_buf, &result, plan.render_options, compact).map_err(|error| {
+                    AqError::message(format!(
+                        "stream result at {}: {error}",
+                        stream_record_location(path, line_number)
+                    ))
+                })
+            },
+        );
+        if let Err(StreamFailure::Query(error) | StreamFailure::Output(error)) = eval_res {
+            return Err(error);
+        }
+    } else {
+        let results =
+            evaluate_with_bindings_and_context(plan.query, &value, plan.bindings, context)?
+                .into_vec();
+        if plan.seq && json_output {
+            for result in &results {
+                out_buf.push(0x1e);
+                let rendered = render(
+                    std::slice::from_ref(result),
+                    plan.output_format,
+                    plan.render_options,
+                )
+                .map_err(|error| {
+                    AqError::message(format!(
+                        "stream result at {}: {error}",
+                        stream_record_location(path, line_number)
+                    ))
+                })?;
+                let rendered = if plan.use_color {
+                    colorize(&rendered, plan.output_format)
+                } else {
+                    rendered
+                };
+                out_buf.extend_from_slice(rendered.as_bytes());
+            }
+        } else {
+            let rendered =
+                render(&results, plan.output_format, plan.render_options).map_err(|error| {
+                    AqError::message(format!(
+                        "stream result at {}: {error}",
+                        stream_record_location(path, line_number)
+                    ))
+                })?;
+            let rendered = if plan.use_color {
+                colorize(&rendered, plan.output_format)
+            } else {
+                rendered
+            };
+            out_buf.extend_from_slice(rendered.as_bytes());
+        }
+    }
+
+    if plan.unbuffered || out_buf.len() >= 64 * 1024 {
+        stdout
+            .write_all(out_buf)
+            .map_err(|error| AqError::io(None, error))?;
+        if plan.unbuffered {
+            stdout.flush().map_err(|error| AqError::io(None, error))?;
+        }
+        out_buf.clear();
+    }
     Ok(())
 }
 
@@ -3631,15 +4215,22 @@ fn resolve_detect_conflicts(
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
+
     #[cfg(feature = "starlark")]
     use crate::app::{
         complete_described_word_candidates, complete_path_candidates, find_completion_start,
+        repl_has_unclosed_delimiters_or_string, repl_needs_more_input_interactive,
         AqStarlarkReplCompletionState,
+    };
+    use crate::app::{
+        has_end_of_options_marker, parse_format_fast, split_shell_like_words, suggest_similar_flag,
     };
     #[cfg(feature = "starlark")]
     use crate::error::AqError;
     #[cfg(feature = "starlark")]
     use crate::format::DetectConflictPolicy;
+    use crate::format::Format;
     #[cfg(feature = "starlark")]
     use crate::starlark::{StarlarkCapabilities, StarlarkContext, StarlarkReplSession};
     #[cfg(feature = "starlark")]
@@ -3755,5 +4346,82 @@ mod tests {
         assert!(completions
             .iter()
             .any(|completion| completion.value == "json"));
+
+        // Restricted REPL must not leak directory listings via `:load <TAB>`.
+        let mut restricted_state = AqStarlarkReplCompletionState::default();
+        restricted_state.refresh_from_session(&repl_session().expect("session should build"));
+        let (_, load_completions) = restricted_state.complete_candidates(":load ", ":load ".len());
+        assert!(load_completions.is_empty());
+
+        // Subdirectory path completion after trailing `/`.
+        let sub_root = std::env::temp_dir().join(format!("aq-repl-subdir-{}", std::process::id()));
+        let sub_dir = sub_root.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("sub dir should exist");
+        let nested_file = sub_dir.join("helper.star");
+        std::fs::write(&nested_file, "x = 1\n").expect("nested file should write");
+        let sub_completions = complete_path_candidates(&sub_root, "sub/");
+        assert!(
+            sub_completions
+                .iter()
+                .any(|c| c.value == format!("sub{}helper.star", std::path::MAIN_SEPARATOR)),
+            "expected sub/helper.star in {sub_completions:?}"
+        );
+        let _ = std::fs::remove_file(&nested_file);
+        let _ = std::fs::remove_dir(&sub_dir);
+        let _ = std::fs::remove_dir(&sub_root);
+
+        // Word-boundary, multi-space, zero-arg, `:doc :cmd`, `:aq`, and standard builtins.
+        let (_, double_space_quit) =
+            restricted_state.complete_candidates(":quit  ", ":quit  ".len());
+        assert!(double_space_quit.is_empty());
+        let (_, bad_boundary) = restricted_state.complete_candidates(":loadfoo", ":loadfoo".len());
+        assert!(bad_boundary.is_empty());
+        let (doc_start, doc_cmd) =
+            restricted_state.complete_candidates(":doc :lo", ":doc :lo".len());
+        assert_eq!(doc_start, 5);
+        assert!(doc_cmd.iter().any(|c| c.value == ":load"));
+        let (_, aq_completions) = restricted_state.complete_candidates(":aq sl", ":aq sl".len());
+        assert!(aq_completions.iter().any(|c| c.value == "slug"));
+        let (_, aq_prefixed) = restricted_state.complete_candidates(":aq aq.sl", ":aq aq.sl".len());
+        assert!(aq_prefixed.iter().any(|c| c.value == "slug"));
+        let (_, std_builtins) = restricted_state.complete_candidates("sor", "sor".len());
+        assert!(std_builtins.iter().any(|c| c.value == "sorted"));
+
+        // Multiline validator: triple-quoted strings and interactive multi-statement blocks.
+        assert!(repl_has_unclosed_delimiters_or_string(
+            "x = \"\"\"hello\n\"world\""
+        ));
+        assert!(!repl_has_unclosed_delimiters_or_string(
+            "x = \"\"\"hello\n\"world\"\"\"\""
+        ));
+        assert!(repl_needs_more_input_interactive(
+            "def f(x):\n    y = x + 1"
+        ));
+        assert!(!repl_needs_more_input_interactive(
+            "def f(x):\n    y = x + 1\n    return y\n\n"
+        ));
+    }
+
+    #[test]
+    fn cli_flag_helpers_handle_typos_aliases_and_end_of_options() {
+        assert_eq!(suggest_similar_flag("--slrup").as_deref(), Some("--slurp"));
+        assert!(!has_end_of_options_marker(&[
+            OsString::from("aq"),
+            OsString::from("--arg"),
+            OsString::from("x"),
+            OsString::from("--"),
+            OsString::from("--bogus"),
+        ]));
+        assert!(has_end_of_options_marker(&[
+            OsString::from("aq"),
+            OsString::from("--"),
+            OsString::from("-1"),
+        ]));
+        assert_eq!(parse_format_fast("yml", false), Some(Format::Yaml));
+        assert_eq!(parse_format_fast("ndjson", false), Some(Format::Jsonl));
+        assert_eq!(
+            split_shell_like_words(r"--arg x C:\tmp\foo").expect("words should parse"),
+            vec!["--arg", "x", "C:tmpfoo"]
+        );
     }
 }

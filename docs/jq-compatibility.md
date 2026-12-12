@@ -31,11 +31,12 @@ subset draws from the same files except the two oniguruma regex files.
 ## Drop-in use
 
 `aq` accepts jq's command line: every jq 1.8 builtin, and the flags `-n`,
-`-r`, `-j`, `-a`, `-s`, `-c`, `-C`, `-M`, `-S`, `-e`, `-f`, `-L`, `--tab`,
-`--indent`, `--stream`, `--seq`, `--arg`, `--argjson`, `--slurpfile`,
-`--rawfile`, `--args`, `--jsonargs`, `--raw-output0`, and `--unbuffered`. A
-program may start with `-`, as in `aq -n '-1 * 2'`. Everything `aq` adds
-(other formats, `-o`, `-p`, `-i`, `--line-stream`, Starlark) is opt-in.
+`-R`, `-r`, `-j`, `-a`, `-b`, `-s`, `-c` / `--compact-output`, `-C`,
+`-M` / `--no-color`, `-S`, `-e`, `-f`, `-L`, `--tab`, `--indent`, `--stream`,
+`--seq`, `--arg`, `--argjson`, `--slurpfile`, `--rawfile`, `--args`,
+`--jsonargs`, `--raw-output0`, and `--unbuffered`. A program may start with `-`,
+as in `aq -n '-1 * 2'`. Everything `aq` adds (other formats, `-o`, `-p`, `-i`,
+`--line-stream`, Starlark) is opt-in.
 
 ## Known differences
 

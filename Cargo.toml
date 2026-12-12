@@ -1,6 +1,6 @@
 [package]
 name = "aq"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 description = "jq-compatible query tool for JSON, JSONL, YAML, TOML, CSV, and TSV, with Starlark scripting"
 license = "MIT"
@@ -21,21 +21,26 @@ blake3 = { version = "1.8.3", optional = true }
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 clap_complete = "4"
+compact_str = { version = "0.9", features = ["serde"] }
 fancy-regex = { version = "0.19.2", features = ["leftmost_longest"] }
 foldhash = "0.2.0"
+granit-parser = { version = "2.2", default-features = false, features = ["std", "error_messages"] }
 indexmap = { version = "2", features = ["serde"] }
+itoa = "1"
 libm = "0.2.16"
+memchr = "2"
 mimalloc = { version = "0.1.52", features = ["v2"] }
 reedline = { version = "0.46.0", optional = true }
 regex = { version = "1.12.3", optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order", "unbounded_depth"] }
-serde_yaml_ng = "0.10"
 sha1 = { version = "0.10.6", optional = true }
 sha2 = { version = "0.10.9", optional = true }
 starlark = { version = "0.13.0", optional = true }
 thiserror = "2"
-toml = { version = "0.8", features = ["preserve_order"] }
+toml = { version = "1.2", features = ["preserve_order", "fast_hash"] }
+toml_parser = "1.1"
+zmij = "1"
 
 [profile.release]
 lto = "thin"

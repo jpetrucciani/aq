@@ -43,7 +43,10 @@ use crate::format::{
     parse_text, read_path, render, DetectConflictPolicy, Format, InputDocument, RenderOptions,
 };
 use crate::inplace::write_atomic;
-use crate::query::{evaluate, parse};
+use crate::query::{
+    evaluate_with_bindings_and_context, parse_with_options, EvaluationContext, ParseOptions,
+    QueryCapabilities,
+};
 use crate::value::{
     parse_common_datetime_string, parse_date_string, DecimalValue, ObjectMap, Value,
 };
@@ -703,6 +706,7 @@ pub fn evaluate_inline(
         context.detect_conflicts,
         context.current_format_name.as_deref(),
         &context.base_dir,
+        context.capabilities,
     );
     let result = evaluate_ast_in_module(&module, &globals, ast, context)?;
     from_starlark_value(result)
@@ -731,6 +735,7 @@ pub fn evaluate_file(
         context.detect_conflicts,
         context.current_format_name.as_deref(),
         &context.base_dir,
+        context.capabilities,
     );
     evaluate_ast_in_module(&module, &globals, ast, context)?;
     let main = module
@@ -769,6 +774,7 @@ impl StarlarkReplSession {
             context.detect_conflicts,
             context.current_format_name.as_deref(),
             &context.base_dir,
+            context.capabilities,
         );
         let aq_names = repl_namespace_names(&module, &globals, &context, "aq")?;
         Ok(Self {
@@ -931,12 +937,12 @@ pub fn aq_helper_description(name: &str) -> Option<&'static str> {
             Some("keep portable Kubernetes manifest metadata and drop live-object fields")
         }
         "collect_paths" => Some("collect transformed values from matching paths"),
-        "copy" => Some("copy a file or directory path, requires filesystem"),
+        "copy" => Some("copy a file path, requires filesystem"),
         "date" => Some("parse a string into aq.date"),
         "datetime" => Some("parse a string into aq.datetime"),
         "delete_path" => Some("delete one deep path from a value"),
         "delete_paths" => Some("delete multiple deep paths from a value"),
-        "drop_nulls" => Some("recursively remove nulls from arrays and objects"),
+        "drop_nulls" => Some("remove nulls from arrays and objects (optionally recursive)"),
         "env" => Some("read an environment variable, requires environment"),
         "exists" => Some("test whether a path exists, requires filesystem"),
         "find_paths" => Some("return paths selected by a predicate"),
@@ -949,8 +955,8 @@ pub fn aq_helper_description(name: &str) -> Option<&'static str> {
         "is_file" => Some("test whether a path is a file, requires filesystem"),
         "kebab_case" => Some("normalize text to kebab-case"),
         "list_dir" => Some("list directory entries, requires filesystem"),
-        "merge" => Some("deep-merge two values"),
-        "merge_all" => Some("deep-merge an array of values"),
+        "merge" => Some("merge two values (optionally deep)"),
+        "merge_all" => Some("merge an array of values (optionally deep)"),
         "mkdir" => Some("create a directory, requires filesystem"),
         "now" => Some("return the current UTC datetime, requires time"),
         "omit_paths" => Some("remove selected deep paths from a value"),
@@ -1005,7 +1011,7 @@ pub fn aq_helper_description(name: &str) -> Option<&'static str> {
         "shell_escape" => Some("quote text for a POSIX shell"),
         "slug" => Some("normalize text to a URL-safe slug"),
         "snake_case" => Some("normalize text to snake_case"),
-        "sort_keys" => Some("recursively sort object keys"),
+        "sort_keys" => Some("sort object keys (optionally recursive)"),
         "stat" => Some("stat a filesystem path, requires filesystem"),
         "timedelta" => Some("construct an aq.timedelta duration"),
         "timestamp" => Some("return the current UNIX timestamp, requires time"),
@@ -1032,42 +1038,42 @@ pub fn aq_helper_description(name: &str) -> Option<&'static str> {
 
 pub fn aq_helper_signature(name: &str) -> Option<&'static str> {
     match name {
-        "base64_decode" => Some("aq.base64_decode(text, urlsafe = False)"),
-        "base64_encode" => Some("aq.base64_encode(text, urlsafe = False, pad = True)"),
+        "base64_decode" => Some("aq.base64_decode(text, *, urlsafe = False)"),
+        "base64_encode" => Some("aq.base64_encode(text, *, urlsafe = False, pad = True)"),
         "base_dir" => Some("aq.base_dir()"),
-        "blake3" => Some("aq.blake3(text, encoding = \"hex\")"),
+        "blake3" => Some("aq.blake3(text, *, encoding = \"hex\")"),
         "camel_case" => Some("aq.camel_case(text)"),
         "clean_k8s_metadata" => Some("aq.clean_k8s_metadata(value)"),
-        "collect_paths" => Some("aq.collect_paths(value, function, leaves_only = False)"),
-        "copy" => Some("aq.copy(source, destination, overwrite = False)"),
+        "collect_paths" => Some("aq.collect_paths(value, function, *, leaves_only = False)"),
+        "copy" => Some("aq.copy(source, destination, *, overwrite = False)"),
         "date" => Some("aq.date(text)"),
         "datetime" => Some("aq.datetime(text)"),
         "delete_path" => Some("aq.delete_path(value, path)"),
         "delete_paths" => Some("aq.delete_paths(value, paths)"),
-        "drop_nulls" => Some("aq.drop_nulls(value, recursive = False)"),
+        "drop_nulls" => Some("aq.drop_nulls(value, *, recursive = False)"),
         "env" => Some("aq.env(name)"),
         "exists" => Some("aq.exists(path)"),
-        "find_paths" => Some("aq.find_paths(value, function, leaves_only = False)"),
+        "find_paths" => Some("aq.find_paths(value, function, *, leaves_only = False)"),
         "format" => Some("aq.format()"),
         "get_path" => Some("aq.get_path(value, path)"),
-        "glob" => Some("aq.glob(pattern, include_dirs = False)"),
-        "hash" => Some("aq.hash(text, algorithm = \"sha256\", encoding = \"hex\")"),
-        "hash_file" => Some("aq.hash_file(path, algorithm = \"sha256\", encoding = \"hex\")"),
+        "glob" => Some("aq.glob(pattern, *, include_dirs = False)"),
+        "hash" => Some("aq.hash(text, *, algorithm = \"sha256\", encoding = \"hex\")"),
+        "hash_file" => Some("aq.hash_file(path, *, algorithm = \"sha256\", encoding = \"hex\")"),
         "is_dir" => Some("aq.is_dir(path)"),
         "is_file" => Some("aq.is_file(path)"),
         "kebab_case" => Some("aq.kebab_case(text)"),
-        "list_dir" => Some("aq.list_dir(path = \".\")"),
-        "merge" => Some("aq.merge(left, right, deep = False)"),
-        "merge_all" => Some("aq.merge_all(values, deep = False)"),
-        "mkdir" => Some("aq.mkdir(path, parents = False)"),
+        "list_dir" => Some("aq.list_dir(*, path = \".\")"),
+        "merge" => Some("aq.merge(left, right, *, deep = False)"),
+        "merge_all" => Some("aq.merge_all(values, *, deep = False)"),
+        "mkdir" => Some("aq.mkdir(path, *, parents = False)"),
         "now" => Some("aq.now()"),
         "omit_paths" => Some("aq.omit_paths(value, paths)"),
-        "omit_where" => Some("aq.omit_where(value, function, leaves_only = False)"),
+        "omit_where" => Some("aq.omit_where(value, function, *, leaves_only = False)"),
         "parse" => Some("aq.parse(text, format)"),
         "parse_all" => Some("aq.parse_all(text, format)"),
-        "paths" => Some("aq.paths(value, leaves_only = False)"),
+        "paths" => Some("aq.paths(value, *, leaves_only = False)"),
         "pick_paths" => Some("aq.pick_paths(value, paths)"),
-        "pick_where" => Some("aq.pick_where(value, function, leaves_only = False)"),
+        "pick_where" => Some("aq.pick_where(value, function, *, leaves_only = False)"),
         "query_all" => Some("aq.query_all(expr, input)"),
         "query_one" => Some("aq.query_one(expr, input)"),
         "read" => Some("aq.read(path)"),
@@ -1089,28 +1095,28 @@ pub fn aq_helper_signature(name: &str) -> Option<&'static str> {
         "regex_replace" => Some("aq.regex_replace(pattern, replacement, text)"),
         "regex_replace_all" => Some("aq.regex_replace_all(pattern, replacement, text)"),
         "regex_split" => Some("aq.regex_split(pattern, text)"),
-        "relative_path" => Some("aq.relative_path(path, start = \".\")"),
-        "remove" => Some("aq.remove(path, recursive = False, missing_ok = False)"),
-        "rename" => Some("aq.rename(source, destination, overwrite = False)"),
-        "render" => Some("aq.render(value, format, compact = False)"),
-        "render_all" => Some("aq.render_all(values, format, compact = False)"),
+        "relative_path" => Some("aq.relative_path(path, *, start = \".\")"),
+        "remove" => Some("aq.remove(path, *, recursive = False, missing_ok = False)"),
+        "rename" => Some("aq.rename(source, destination, *, overwrite = False)"),
+        "render" => Some("aq.render(value, format, *, compact = False)"),
+        "render_all" => Some("aq.render_all(values, format, *, compact = False)"),
         "resolve_path" => Some("aq.resolve_path(path)"),
         "rewrite_text" => Some("aq.rewrite_text(path, function)"),
         "rewrite_text_glob" => Some("aq.rewrite_text_glob(pattern, function)"),
-        "semver_bump" => Some("aq.semver_bump(text, part, prerelease_label = \"rc\")"),
+        "semver_bump" => Some("aq.semver_bump(text, part, *, prerelease_label = \"rc\")"),
         "semver_compare" => Some("aq.semver_compare(left, right)"),
         "semver_parse" => Some("aq.semver_parse(text)"),
         "set_path" => Some("aq.set_path(value, path, replacement)"),
-        "sha1" => Some("aq.sha1(text, encoding = \"hex\")"),
-        "sha256" => Some("aq.sha256(text, encoding = \"hex\")"),
-        "sha512" => Some("aq.sha512(text, encoding = \"hex\")"),
+        "sha1" => Some("aq.sha1(text, *, encoding = \"hex\")"),
+        "sha256" => Some("aq.sha256(text, *, encoding = \"hex\")"),
+        "sha512" => Some("aq.sha512(text, *, encoding = \"hex\")"),
         "shell_escape" => Some("aq.shell_escape(text)"),
         "slug" => Some("aq.slug(text)"),
         "snake_case" => Some("aq.snake_case(text)"),
-        "sort_keys" => Some("aq.sort_keys(value, recursive = False)"),
+        "sort_keys" => Some("aq.sort_keys(value, *, recursive = False)"),
         "stat" => Some("aq.stat(path)"),
         "timedelta" => Some(
-            "aq.timedelta(weeks = 0, days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0, microseconds = 0, nanoseconds = 0)",
+            "aq.timedelta(*, weeks = 0, days = 0, hours = 0, minutes = 0, seconds = 0, milliseconds = 0, microseconds = 0, nanoseconds = 0)",
         ),
         "timestamp" => Some("aq.timestamp()"),
         "title_case" => Some("aq.title_case(text)"),
@@ -1120,18 +1126,20 @@ pub fn aq_helper_signature(name: &str) -> Option<&'static str> {
         "url_decode_component" => Some("aq.url_decode_component(text)"),
         "url_encode_component" => Some("aq.url_encode_component(text)"),
         "walk" => Some("aq.walk(value, function)"),
-        "walk_files" => Some("aq.walk_files(path = \".\", include_dirs = False)"),
+        "walk_files" => Some("aq.walk_files(*, path = \".\", include_dirs = False)"),
         "walk_paths" => Some("aq.walk_paths(value, function)"),
-        "write" => Some("aq.write(path, value, format, compact = False, parents = False)"),
-        "write_all" => Some("aq.write_all(path, values, format, compact = False, parents = False)"),
+        "write" => Some("aq.write(path, value, format, *, compact = False, parents = False)"),
+        "write_all" => {
+            Some("aq.write_all(path, values, format, *, compact = False, parents = False)")
+        }
         "write_batch" => {
-            Some("aq.write_batch(entries, format, compact = False, parents = False)")
+            Some("aq.write_batch(entries, format, *, compact = False, parents = False)")
         }
         "write_batch_all" => {
-            Some("aq.write_batch_all(entries, format, compact = False, parents = False)")
+            Some("aq.write_batch_all(entries, format, *, compact = False, parents = False)")
         }
-        "write_text" => Some("aq.write_text(path, text, parents = False)"),
-        "write_text_batch" => Some("aq.write_text_batch(entries, parents = False)"),
+        "write_text" => Some("aq.write_text(path, text, *, parents = False)"),
+        "write_text_batch" => Some("aq.write_text_batch(entries, *, parents = False)"),
         _ => None,
     }
 }
@@ -1145,18 +1153,117 @@ pub fn aq_helper_completion_detail(name: &str) -> Option<String> {
     }
 }
 
+pub const STARLARK_TOP_LEVEL_BUILTINS: &[(&str, &str, &str)] = &[
+    ("abs", "abs(x)", "return the absolute value of a number"),
+    (
+        "all",
+        "all(iterable)",
+        "return True if every element is truthy",
+    ),
+    (
+        "any",
+        "any(iterable)",
+        "return True if any element is truthy",
+    ),
+    ("bool", "bool(x = False)", "convert a value to a boolean"),
+    (
+        "chr",
+        "chr(i)",
+        "return the string for a Unicode code point",
+    ),
+    ("dict", "dict(...)", "construct a dictionary"),
+    ("dir", "dir(x)", "return attribute names of a value"),
+    (
+        "enumerate",
+        "enumerate(iterable, start = 0)",
+        "yield (index, element) tuples",
+    ),
+    (
+        "fail",
+        "fail(*args)",
+        "abort evaluation with an error message",
+    ),
+    (
+        "float",
+        "float(x = 0.0)",
+        "convert a number or string to float",
+    ),
+    (
+        "getattr",
+        "getattr(x, name, default)",
+        "get a named attribute of a value",
+    ),
+    (
+        "hasattr",
+        "hasattr(x, name)",
+        "test whether a value has a named attribute",
+    ),
+    ("hash", "hash(s)", "return a hash integer for a string"),
+    ("int", "int(x, base = 10)", "convert a value to an integer"),
+    (
+        "len",
+        "len(x)",
+        "return the length of a collection or string",
+    ),
+    ("list", "list(iterable = [])", "construct a list"),
+    (
+        "log",
+        "log(value)",
+        "write one Starlark value to stderr and return None",
+    ),
+    (
+        "max",
+        "max(iterable, *, key = ...)",
+        "return the largest item",
+    ),
+    (
+        "min",
+        "min(iterable, *, key = ...)",
+        "return the smallest item",
+    ),
+    (
+        "ord",
+        "ord(c)",
+        "return the Unicode code point of a one-character string",
+    ),
+    (
+        "range",
+        "range([start,] stop[, step])",
+        "generate a sequence of integers",
+    ),
+    ("repr", "repr(x)", "return a Starlark string representation"),
+    (
+        "reversed",
+        "reversed(seq)",
+        "return a list with elements in reverse order",
+    ),
+    (
+        "sorted",
+        "sorted(iterable, *, key = ..., reverse = False)",
+        "return a new sorted list",
+    ),
+    ("str", "str(x = \"\")", "convert a value to a string"),
+    ("tuple", "tuple(iterable = ())", "construct a tuple"),
+    (
+        "type",
+        "type(x)",
+        "return the Starlark type name of a value",
+    ),
+    ("zip", "zip(*iterables)", "aggregate elements into tuples"),
+];
+
 pub fn starlark_top_level_builtin_description(name: &str) -> Option<&'static str> {
-    match name {
-        "log" => Some("write one Starlark value to stderr and return None"),
-        _ => None,
-    }
+    STARLARK_TOP_LEVEL_BUILTINS
+        .iter()
+        .find(|(builtin, _, _)| *builtin == name)
+        .map(|(_, _, description)| *description)
 }
 
 pub fn starlark_top_level_builtin_signature(name: &str) -> Option<&'static str> {
-    match name {
-        "log" => Some("log(value)"),
-        _ => None,
-    }
+    STARLARK_TOP_LEVEL_BUILTINS
+        .iter()
+        .find(|(builtin, _, _)| *builtin == name)
+        .map(|(_, signature, _)| *signature)
 }
 
 pub fn starlark_top_level_builtin_completion_detail(name: &str) -> Option<String> {
@@ -1198,11 +1305,18 @@ fn install_runtime_context(
     detect_conflicts: DetectConflictPolicy,
     current_format_name: Option<&str>,
     base_dir: &Path,
+    capabilities: StarlarkCapabilities,
 ) {
+    let cap_bits = (i32::from(capabilities.filesystem))
+        | (i32::from(capabilities.environment) << 1)
+        | (i32::from(capabilities.time) << 2);
     module.set_extra_value(heap.alloc((
-        detect_conflicts.to_string(),
-        current_format_name.unwrap_or_default().to_owned(),
-        base_dir.to_string_lossy().into_owned(),
+        (
+            detect_conflicts.to_string(),
+            current_format_name.unwrap_or_default().to_owned(),
+            base_dir.to_string_lossy().into_owned(),
+        ),
+        cap_bits,
     )));
 }
 
@@ -1308,14 +1422,14 @@ fn from_starlark_value(value: StarlarkValue) -> Result<Value, AqError> {
         return Ok(Value::array(out));
     }
     if let Some(dict) = DictRef::from_value(value) {
-        let mut out = IndexMap::with_capacity_and_hasher(dict.len(), Default::default());
+        let mut out = ObjectMap::with_capacity_and_hasher(dict.len(), Default::default());
         for (key, value) in dict.iter() {
             let Some(key) = key.unpack_str() else {
                 return Err(AqError::Starlark(
                     "starlark objects must use string keys".to_string(),
                 ));
             };
-            out.insert(key.to_owned(), from_starlark_value(value)?);
+            out.insert(key.into(), from_starlark_value(value)?);
         }
         return Ok(Value::object(out));
     }
@@ -1330,11 +1444,34 @@ fn from_starlark_value(value: StarlarkValue) -> Result<Value, AqError> {
 fn runtime_context(
     eval: &mut Evaluator<'_, '_, '_>,
 ) -> Result<(DetectConflictPolicy, Option<String>, PathBuf), StarlarkBuiltinError> {
+    let (detect_conflicts, current_format_name, base_dir, _) = runtime_context_with_caps(eval)?;
+    Ok((detect_conflicts, current_format_name, base_dir))
+}
+
+fn runtime_context_with_caps(
+    eval: &mut Evaluator<'_, '_, '_>,
+) -> Result<
+    (
+        DetectConflictPolicy,
+        Option<String>,
+        PathBuf,
+        StarlarkCapabilities,
+    ),
+    StarlarkBuiltinError,
+> {
     let extra = eval.module().extra_value().ok_or_else(|| {
         StarlarkBuiltinError::new("internal error: missing starlark runtime context")
     })?;
-    let tuple = TupleRef::from_value(extra).ok_or_else(|| {
+    let outer = TupleRef::from_value(extra).ok_or_else(|| {
         StarlarkBuiltinError::new("internal error: invalid starlark runtime context")
+    })?;
+    if outer.len() != 2 {
+        return Err(StarlarkBuiltinError::new(
+            "internal error: malformed starlark runtime context",
+        ));
+    }
+    let tuple = TupleRef::from_value(outer.content()[0]).ok_or_else(|| {
+        StarlarkBuiltinError::new("internal error: malformed starlark runtime context")
     })?;
     if tuple.len() != 3 {
         return Err(StarlarkBuiltinError::new(
@@ -1351,6 +1488,9 @@ fn runtime_context(
     let base_dir = tuple.content()[2].unpack_str().ok_or_else(|| {
         StarlarkBuiltinError::new("internal error: malformed starlark base-dir context")
     })?;
+    let cap_bits = outer.content()[1].unpack_i32().ok_or_else(|| {
+        StarlarkBuiltinError::new("internal error: malformed starlark capabilities context")
+    })?;
 
     let detect_conflicts = parse_detect_conflicts_name(detect_conflicts)?;
     let current_format_name = if current_format_name.is_empty() {
@@ -1358,10 +1498,16 @@ fn runtime_context(
     } else {
         Some(current_format_name.to_owned())
     };
+    let capabilities = StarlarkCapabilities {
+        filesystem: (cap_bits & 1) != 0,
+        environment: (cap_bits & 2) != 0,
+        time: (cap_bits & 4) != 0,
+    };
     Ok((
         detect_conflicts,
         current_format_name,
         PathBuf::from(base_dir),
+        capabilities,
     ))
 }
 
@@ -1421,7 +1567,7 @@ fn to_starlark_value<'v>(value: &Value, heap: &'v Heap) -> starlark::Result<Star
         Value::Object(values) => {
             let mut out = SmallMap::with_capacity(values.len());
             for (key, value) in values.iter() {
-                out.insert(key.clone(), to_starlark_value(value, heap)?);
+                out.insert(key.as_str(), to_starlark_value(value, heap)?);
             }
             Ok(heap.alloc(out))
         }
@@ -1434,7 +1580,7 @@ fn to_starlark_value<'v>(value: &Value, heap: &'v Heap) -> starlark::Result<Star
         }
         Value::DateTime(value) => Ok(heap.alloc(AqDateTime::new(*value))),
         Value::Date(value) => Ok(heap.alloc(AqDate::new(*value))),
-        Value::Tagged { value, .. } => to_starlark_value(value, heap),
+        Value::Tagged(tagged) => to_starlark_value(&tagged.value, heap),
     }
 }
 
@@ -1525,7 +1671,7 @@ fn starlark_kind_name(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { value, .. } => starlark_kind_name(value),
+        Value::Tagged(tagged) => starlark_kind_name(&tagged.value),
     }
 }
 
@@ -1595,7 +1741,7 @@ fn get_path_value(
     for component in path {
         current = match component {
             StarlarkPathComponent::Field(name) => match current.untagged() {
-                Value::Object(fields) => fields.get(name).cloned().unwrap_or(Value::Null),
+                Value::Object(fields) => fields.get(name.as_str()).cloned().unwrap_or(Value::Null),
                 Value::Null => Value::Null,
                 Value::Array(_) => {
                     return Err(StarlarkBuiltinError::new("cannot index array with string"));
@@ -1632,8 +1778,8 @@ fn set_path_value(
     path: &[StarlarkPathComponent],
     replacement: &Value,
 ) -> Result<Value, StarlarkBuiltinError> {
-    if let Value::Tagged { value, .. } = input {
-        return Ok(input.retagged_like(set_path_value(value, path, replacement)?));
+    if let Value::Tagged(tagged) = input {
+        return Ok(input.retagged_like(set_path_value(&tagged.value, path, replacement)?));
     }
 
     let Some((component, tail)) = path.split_first() else {
@@ -1643,16 +1789,16 @@ fn set_path_value(
     match component {
         StarlarkPathComponent::Field(name) => match input {
             Value::Object(fields) => {
-                let child = fields.get(name).cloned().unwrap_or(Value::Null);
+                let child = fields.get(name.as_str()).cloned().unwrap_or(Value::Null);
                 let updated_child = set_path_value(&child, tail, replacement)?;
                 let mut updated = IndexMap::clone(fields);
-                updated.insert(name.clone(), updated_child);
+                updated.insert(name.as_str().into(), updated_child);
                 Ok(Value::object(updated))
             }
             Value::Null => {
                 let updated_child = set_path_value(&Value::Null, tail, replacement)?;
-                let mut updated = IndexMap::default();
-                updated.insert(name.clone(), updated_child);
+                let mut updated = ObjectMap::default();
+                updated.insert(name.as_str().into(), updated_child);
                 Ok(Value::object(updated))
             }
             Value::Array(_) => Err(StarlarkBuiltinError::new("cannot index array with string")),
@@ -1673,6 +1819,7 @@ fn set_path_index(
 ) -> Result<Value, StarlarkBuiltinError> {
     match input {
         Value::Array(items) => {
+            const MAX_AUTO_GROW_ARRAY_INDEX: usize = 67_108_864;
             let resolved = if index < 0 {
                 resolve_array_index(index, items.len()).ok_or_else(|| {
                     StarlarkBuiltinError::new("out of bounds negative array index")
@@ -1681,6 +1828,9 @@ fn set_path_index(
                 usize::try_from(index)
                     .map_err(|_| StarlarkBuiltinError::new("array index is out of range"))?
             };
+            if resolved >= items.len() && resolved > MAX_AUTO_GROW_ARRAY_INDEX {
+                return Err(StarlarkBuiltinError::new("array index is out of range"));
+            }
             let child = items.get(resolved).cloned().unwrap_or(Value::Null);
             let updated_child = set_path_value(&child, tail, replacement)?;
             let mut updated = items.to_vec();
@@ -1691,6 +1841,7 @@ fn set_path_index(
             Ok(Value::array(updated))
         }
         Value::Null => {
+            const MAX_AUTO_GROW_ARRAY_INDEX: usize = 67_108_864;
             if index < 0 {
                 return Err(StarlarkBuiltinError::new(
                     "out of bounds negative array index",
@@ -1698,6 +1849,9 @@ fn set_path_index(
             }
             let resolved = usize::try_from(index)
                 .map_err(|_| StarlarkBuiltinError::new("array index is out of range"))?;
+            if resolved > MAX_AUTO_GROW_ARRAY_INDEX {
+                return Err(StarlarkBuiltinError::new("array index is out of range"));
+            }
             let updated_child = set_path_value(&Value::Null, tail, replacement)?;
             let mut updated = Vec::new();
             updated.resize(resolved + 1, Value::Null);
@@ -1720,8 +1874,8 @@ fn delete_paths_value(
         return Ok(Value::Null);
     }
 
-    if let Value::Tagged { value, .. } = input {
-        return Ok(input.retagged_like(delete_paths_value(value, paths)?));
+    if let Value::Tagged(tagged) = input {
+        return Ok(input.retagged_like(delete_paths_value(&tagged.value, paths)?));
     }
 
     match input {
@@ -1739,8 +1893,8 @@ fn clean_k8s_metadata_object(input: &Value) -> Value {
     const PORTABLE_METADATA_FIELDS: &[&str] =
         &["annotations", "generateName", "labels", "name", "namespace"];
 
-    if let Value::Tagged { value, .. } = input {
-        return input.retagged_like(clean_k8s_metadata_object(value));
+    if let Value::Tagged(tagged) = input {
+        return input.retagged_like(clean_k8s_metadata_object(&tagged.value));
     }
 
     let Value::Object(fields) = input else {
@@ -1757,8 +1911,8 @@ fn clean_k8s_metadata_object(input: &Value) -> Value {
 }
 
 fn clean_k8s_metadata_value(input: &Value) -> Result<Value, StarlarkBuiltinError> {
-    if let Value::Tagged { value, .. } = input {
-        return Ok(input.retagged_like(clean_k8s_metadata_value(value)?));
+    if let Value::Tagged(tagged) = input {
+        return Ok(input.retagged_like(clean_k8s_metadata_value(&tagged.value)?));
     }
 
     match input {
@@ -1772,10 +1926,10 @@ fn clean_k8s_metadata_value(input: &Value) -> Result<Value, StarlarkBuiltinError
         Value::Object(fields) => {
             let mut cleaned = IndexMap::clone(fields);
             if let Some(metadata) = fields.get("metadata") {
-                cleaned.insert("metadata".to_string(), clean_k8s_metadata_object(metadata));
+                cleaned.insert("metadata".into(), clean_k8s_metadata_object(metadata));
             }
             if let Some(items) = fields.get("items") {
-                cleaned.insert("items".to_string(), clean_k8s_metadata_value(items)?);
+                cleaned.insert("items".into(), clean_k8s_metadata_value(items)?);
             }
             Ok(Value::object(cleaned))
         }
@@ -1806,7 +1960,7 @@ fn value_truthy(value: &Value) -> bool {
         Value::Object(value) => !value.is_empty(),
         Value::Bytes(value) => !value.is_empty(),
         Value::DateTime(_) | Value::Date(_) => true,
-        Value::Tagged { value, .. } => value_truthy(value),
+        Value::Tagged(tagged) => value_truthy(&tagged.value),
     }
 }
 
@@ -1842,7 +1996,7 @@ fn collect_paths_inner(
         }
         Value::Object(fields) => {
             for (key, value) in fields.iter() {
-                path.push(StarlarkPathComponent::Field(key.clone()));
+                path.push(StarlarkPathComponent::Field(key.to_string()));
                 if !leaves_only || !matches!(value.untagged(), Value::Array(_) | Value::Object(_)) {
                     out.push(path.clone());
                 }
@@ -1945,10 +2099,10 @@ fn walk_value_with_path<'v>(
             Value::array(out)
         }
         Value::Object(fields) => {
-            let mut out = IndexMap::with_capacity_and_hasher(fields.len(), Default::default());
+            let mut out = ObjectMap::with_capacity_and_hasher(fields.len(), Default::default());
             for (key, value) in fields.iter() {
                 let mut child_path = path.to_vec();
-                child_path.push(StarlarkPathComponent::Field(key.clone()));
+                child_path.push(StarlarkPathComponent::Field(key.to_string()));
                 out.insert(
                     key.clone(),
                     walk_value_with_path(value, &child_path, function, eval, include_path)?,
@@ -1999,12 +2153,12 @@ fn delete_paths_object(
         }
     }
 
-    let mut updated = IndexMap::default();
+    let mut updated = ObjectMap::default();
     for (key, value) in fields {
-        if direct.contains(key) {
+        if direct.contains(key.as_str()) {
             continue;
         }
-        if let Some(child_paths) = nested.get(key) {
+        if let Some(child_paths) = nested.get(key.as_str()) {
             updated.insert(key.clone(), delete_paths_value(value, child_paths)?);
         } else {
             updated.insert(key.clone(), value.clone());
@@ -2077,18 +2231,18 @@ fn starlark_glob_record(
     value: Value,
     index: Option<usize>,
 ) -> Result<Value, StarlarkBuiltinError> {
-    let mut fields = IndexMap::default();
-    fields.insert("path".to_string(), Value::String(path.to_owned()));
+    let mut fields = ObjectMap::default();
+    fields.insert("path".into(), Value::String(path.to_owned()));
     if let Some(index) = index {
         fields.insert(
-            "index".to_string(),
+            "index".into(),
             Value::Integer(
                 i64::try_from(index)
                     .map_err(|_| StarlarkBuiltinError::new("document index is out of range"))?,
             ),
         );
     }
-    fields.insert("value".to_string(), value);
+    fields.insert("value".into(), value);
     Ok(Value::object(fields))
 }
 
@@ -2119,11 +2273,25 @@ fn starlark_read_glob(
     Ok(values)
 }
 
-fn starlark_query(expr: &str, input: StarlarkValue) -> Result<Vec<Value>, StarlarkBuiltinError> {
-    let query = parse(expr).map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
+fn starlark_query(
+    expr: &str,
+    input: StarlarkValue,
+    base_dir: PathBuf,
+    capabilities: StarlarkCapabilities,
+) -> Result<Vec<Value>, StarlarkBuiltinError> {
+    let query_caps = QueryCapabilities {
+        filesystem: capabilities.filesystem,
+        environment: capabilities.environment,
+        time: capabilities.time,
+    };
+    let parse_options =
+        ParseOptions::with_capabilities(capabilities.filesystem.then_some(base_dir), query_caps);
+    let query = parse_with_options(expr, &parse_options)
+        .map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
     let input =
         from_starlark_value(input).map_err(|error| StarlarkBuiltinError::new(error.to_string()))?;
-    evaluate(&query, &input)
+    let eval_context = EvaluationContext::with_capabilities(query_caps);
+    evaluate_with_bindings_and_context(&query, &input, &IndexMap::default(), &eval_context)
         .map(|stream| stream.into_vec())
         .map_err(|error| StarlarkBuiltinError::new(error.to_string()))
 }
@@ -2183,9 +2351,9 @@ fn starlark_read_text_glob(
     let mut values = Vec::new();
     for path in starlark_glob(pattern, false, base_dir)? {
         let text = starlark_read_text(&path, base_dir)?;
-        let mut record = IndexMap::default();
-        record.insert("path".to_string(), Value::String(path));
-        record.insert("text".to_string(), Value::String(text));
+        let mut record = ObjectMap::default();
+        record.insert("path".into(), Value::String(path));
+        record.insert("text".into(), Value::String(text));
         values.push(Value::object(record));
     }
     Ok(values)
@@ -2307,9 +2475,9 @@ fn starlark_write_text_batch(
             )));
         };
         let bytes = starlark_write_text(&path, &text, parents, base_dir)?;
-        let mut record = IndexMap::default();
-        record.insert("path".to_string(), Value::String(path));
-        record.insert("bytes".to_string(), Value::Integer(bytes));
+        let mut record = ObjectMap::default();
+        record.insert("path".into(), Value::String(path));
+        record.insert("bytes".into(), Value::Integer(bytes));
         results.push(Value::object(record));
     }
     Ok(results)
@@ -2335,9 +2503,9 @@ fn starlark_rewrite_text_glob<'v>(
     let mut results = Vec::new();
     for path in starlark_glob(pattern, false, base_dir)? {
         let bytes = starlark_rewrite_text(&path, function, eval, base_dir)?;
-        let mut record = IndexMap::default();
-        record.insert("path".to_string(), Value::String(path));
-        record.insert("bytes".to_string(), Value::Integer(bytes));
+        let mut record = ObjectMap::default();
+        record.insert("path".into(), Value::String(path));
+        record.insert("bytes".into(), Value::Integer(bytes));
         results.push(Value::object(record));
     }
     Ok(results)
@@ -2365,9 +2533,9 @@ fn starlark_write_batch(
     for (path, value) in entries {
         let rendered = starlark_render_value(value, format, compact, stream)?;
         let bytes = starlark_write_text(&path, &rendered, parents, base_dir)?;
-        let mut record = IndexMap::default();
-        record.insert("path".to_string(), Value::String(path));
-        record.insert("bytes".to_string(), Value::Integer(bytes));
+        let mut record = ObjectMap::default();
+        record.insert("path".into(), Value::String(path));
+        record.insert("bytes".into(), Value::Integer(bytes));
         results.push(Value::object(record));
     }
     Ok(results)
@@ -3620,6 +3788,7 @@ fn load_module_uncached(
         context.detect_conflicts,
         context.current_format_name.as_deref(),
         base_dir,
+        context.capabilities,
     );
 
     {
@@ -3701,20 +3870,26 @@ fn aq_core(builder: &mut GlobalsBuilder) {
     fn query_all<'v>(
         #[starlark(require = pos)] expr: &str,
         #[starlark(require = pos)] input: StarlarkValue<'v>,
-        heap: &'v Heap,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<StarlarkValue<'v>> {
-        let values = starlark_query(expr, input).map_err(starlark::Error::new_other)?;
-        to_starlark_json_array(&values, heap)
+        let (_, _, base_dir, capabilities) =
+            runtime_context_with_caps(eval).map_err(starlark::Error::new_other)?;
+        let values = starlark_query(expr, input, base_dir, capabilities)
+            .map_err(starlark::Error::new_other)?;
+        to_starlark_json_array(&values, eval.heap())
     }
 
     fn query_one<'v>(
         #[starlark(require = pos)] expr: &str,
         #[starlark(require = pos)] input: StarlarkValue<'v>,
-        heap: &'v Heap,
+        eval: &mut Evaluator<'v, '_, '_>,
     ) -> starlark::Result<StarlarkValue<'v>> {
-        let values = starlark_query(expr, input).map_err(starlark::Error::new_other)?;
+        let (_, _, base_dir, capabilities) =
+            runtime_context_with_caps(eval).map_err(starlark::Error::new_other)?;
+        let values = starlark_query(expr, input, base_dir, capabilities)
+            .map_err(starlark::Error::new_other)?;
         match values.as_slice() {
-            [value] => to_starlark_json_value(value, heap),
+            [value] => to_starlark_json_value(value, eval.heap()),
             [] => Err(starlark::Error::new_other(StarlarkBuiltinError::new(
                 format!("aq.query_one expected exactly one result for `{expr}`, got 0"),
             ))),
@@ -6274,5 +6449,71 @@ mod tests {
             }))
             .expect("value should parse")
         );
+    }
+
+    #[test]
+    fn enforces_capabilities_inside_aq_query_helpers_and_caps_set_path() {
+        let restricted = StarlarkContext::new(
+            StarlarkCapabilities::from_flags(false, false, false, false),
+            DetectConflictPolicy::WarnFallback,
+            None,
+            std::env::current_dir().expect("cwd should exist"),
+        );
+
+        let err = evaluate_inline("aq.query_one('env', None)", &Value::Null, &restricted)
+            .expect_err("env should be blocked without --starlark-environment");
+        assert!(err.to_string().contains("--starlark-environment"));
+
+        let err = evaluate_inline("aq.query_one('$ENV', None)", &Value::Null, &restricted)
+            .expect_err("$ENV should be blocked without --starlark-environment");
+        assert!(err.to_string().contains("--starlark-environment"));
+
+        let err = evaluate_inline("aq.query_one('now', None)", &Value::Null, &restricted)
+            .expect_err("now should be blocked without --starlark-time");
+        assert!(err.to_string().contains("--starlark-time"));
+
+        let err = evaluate_inline(
+            "aq.query_one('import \"foo\" as f; .', None)",
+            &Value::Null,
+            &restricted,
+        )
+        .expect_err("import should be blocked without --starlark-filesystem");
+        assert!(err.to_string().contains("--starlark-filesystem"));
+
+        let err = evaluate_inline(
+            "aq.query_one('modulemeta', 'foo')",
+            &Value::Null,
+            &restricted,
+        )
+        .expect_err("modulemeta should be blocked without --starlark-filesystem");
+        assert!(err.to_string().contains("--starlark-filesystem"));
+
+        let err = evaluate_inline(
+            "aq.set_path(None, [1000000000], 1)",
+            &Value::Null,
+            &restricted,
+        )
+        .expect_err("huge set_path index should fail instead of OOM");
+        assert!(err.to_string().contains("out of range"));
+
+        let with_env = StarlarkContext::new(
+            StarlarkCapabilities::from_flags(false, true, false, false),
+            DetectConflictPolicy::WarnFallback,
+            None,
+            std::env::current_dir().expect("cwd should exist"),
+        );
+        let env_val = evaluate_inline("aq.query_one('$ENV | type', None)", &Value::Null, &with_env)
+            .expect("$ENV should work with --starlark-environment");
+        assert_eq!(env_val, Value::String("object".to_string()));
+
+        let with_time = StarlarkContext::new(
+            StarlarkCapabilities::from_flags(false, false, true, false),
+            DetectConflictPolicy::WarnFallback,
+            None,
+            std::env::current_dir().expect("cwd should exist"),
+        );
+        let now_val = evaluate_inline("aq.query_one('now | type', None)", &Value::Null, &with_time)
+            .expect("now should work with --starlark-time");
+        assert_eq!(now_val, Value::String("number".to_string()));
     }
 }

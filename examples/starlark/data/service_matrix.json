@@ -1,0 +1,45 @@
+{
+  "app": "Order Processor",
+  "base": {
+    "apiVersion": "apps/v1",
+    "kind": "Deployment",
+    "metadata": {
+      "name": "order-processor",
+      "labels": {
+        "app": "order-processor"
+      },
+      "uid": "stale-cluster-uid",
+      "resourceVersion": "49102"
+    },
+    "spec": {
+      "replicas": 1,
+      "env": {
+        "LOG_LEVEL": "info",
+        "WORKERS": "4"
+      }
+    }
+  },
+  "environments": {
+    "dev": {
+      "metadata": {
+        "namespace": "orders-dev"
+      },
+      "spec": {
+        "env": {
+          "LOG_LEVEL": "debug"
+        }
+      }
+    },
+    "prod": {
+      "metadata": {
+        "namespace": "orders-prod"
+      },
+      "spec": {
+        "replicas": 6,
+        "env": {
+          "WORKERS": "16"
+        }
+      }
+    }
+  }
+}

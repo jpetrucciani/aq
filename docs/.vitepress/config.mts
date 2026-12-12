@@ -49,16 +49,29 @@ const siteBasePath = normalizeBasePath(process.env.DOCS_BASE_PATH);
 const iconHref = `${siteBasePath}aq-mark.svg`;
 const repositoryUrl = process.env.GITHUB_REPOSITORY
   ? `https://github.com/${process.env.GITHUB_REPOSITORY}`
-  : repositoryUrlFromGitRemote();
+  : repositoryUrlFromGitRemote() ?? "https://github.com/jpetrucciani/aq";
 
 export default defineConfig({
   title: "aq",
-  description: "Universal data query tool",
+  description:
+    "Fast jq-compatible CLI for JSON, JSONL, YAML, TOML, CSV, TSV, tables, and Starlark scripting",
   base: siteBasePath,
   head: [
     ["link", { rel: "icon", type: "image/svg+xml", href: iconHref }],
     ["link", { rel: "shortcut icon", href: iconHref }],
     ["meta", { name: "theme-color", content: "#12313a" }],
+    ["meta", { property: "og:type", content: "website" }],
+    ["meta", { property: "og:site_name", content: "aq" }],
+    ["meta", { property: "og:title", content: "aq — Universal data query tool" }],
+    [
+      "meta",
+      {
+        property: "og:description",
+        content:
+          "Fast jq-compatible CLI for JSON, JSONL, YAML, TOML, CSV, TSV, tables, and Starlark scripting.",
+      },
+    ],
+    ["meta", { name: "twitter:card", content: "summary" }],
   ],
   cleanUrls: true,
   lastUpdated: true,
@@ -72,6 +85,10 @@ export default defineConfig({
     logo: {
       src: "/aq-mark.svg",
       alt: "aq",
+    },
+    outline: {
+      level: [2, 3],
+      label: "On this page",
     },
     nav: [
       { text: "Guide", link: "/" },
@@ -92,10 +109,14 @@ export default defineConfig({
         ],
       },
     ],
+    editLink: {
+      pattern: `${repositoryUrl}/edit/main/docs/:path`,
+      text: "Edit this page on GitHub",
+    },
     search: {
       provider: "local",
     },
-    socialLinks: repositoryUrl ? [{ icon: "github", link: repositoryUrl }] : [],
+    socialLinks: [{ icon: "github", link: repositoryUrl }],
     footer: {
       message: "Structured querying, rewriting, and Starlark scripting across common data formats.",
       copyright: "Released under the MIT License.",

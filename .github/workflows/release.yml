@@ -4,127 +4,359 @@ on:
   push:
     tags:
       - 'v*'
+  workflow_call:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (for example v0.3.0)'
+        required: true
+        type: string
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and publish (defaults to v<Cargo.toml version>)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  prepare:
+    name: prepare release metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      publish: ${{ steps.meta.outputs.publish }}
+    steps:
+      - name: checkout
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - id: meta
+        name: resolve release tag and verify Cargo.toml version
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          cargo_ver="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+            PUBLISH="true"
+          elif [ "${{ github.ref_type }}" = "tag" ]; then
+            TAG="${{ github.ref_name }}"
+            PUBLISH="true"
+          else
+            TAG="v${cargo_ver}"
+            PUBLISH="false"
+          fi
+
+          VERSION="${TAG#v}"
+          if [ "v${cargo_ver}" != "${TAG}" ]; then
+            echo "::error::Tag ${TAG} does not match Cargo.toml version ${cargo_ver}" >&2
+            exit 1
+          fi
+
+          PRERELEASE="false"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "prerelease=${PRERELEASE}"
+            echo "publish=${PUBLISH}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag=${TAG}, version=${VERSION}, prerelease=${PRERELEASE}, publish=${PUBLISH}"
+
   build:
     name: build ${{ matrix.target }} on ${{ matrix.os }}
+    needs: prepare
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
             artifact_name: aq
             artifact_suffix: linux-amd64-musl
-            build_tool: zigbuild
-            smoke_test: true
-          - os: ubuntu-latest
+            static_name: aq-x86_64-linux
+            is_musl: true
+          - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             artifact_name: aq
             artifact_suffix: linux-aarch64-musl
-            build_tool: zigbuild
-            smoke_test: false
+            static_name: aq-aarch64-linux
+            is_musl: true
           - os: macos-latest
             target: aarch64-apple-darwin
             artifact_name: aq
             artifact_suffix: macos-aarch64
-            build_tool: cargo
-            smoke_test: true
+            static_name: aq-aarch64-darwin
+            is_musl: false
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: aq.exe
             artifact_suffix: windows-amd64
-            build_tool: cargo
-            smoke_test: true
+            static_name: ''
+            is_musl: false
 
     steps:
       - name: checkout
         uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
 
-      - name: check tag matches Cargo.toml version
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: install musl toolchain
+        if: matrix.is_musl
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: install rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: build PGO-instrumented binary
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          version="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n1)"
-          if [ "v${version}" != "${TAG}" ]; then
-            echo "tag ${TAG} does not match Cargo.toml version ${version}" >&2
+          set -euo pipefail
+          rm -rf target/pgo-data target/pgo-gen
+          mkdir -p target/pgo-data
+          EXTRA_FLAGS=""
+          if [ "${IS_MUSL}" = "true" ]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-generate=target/pgo-data" \
+            cargo build --release --locked --all-features \
+              --target "${TARGET}" --target-dir target/pgo-gen
+
+      - name: collect and merge PGO profiles
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+        run: |
+          set -euo pipefail
+          BIN="target/pgo-gen/${TARGET}/release/${ARTIFACT_NAME}"
+          bash scripts/pgo_train.sh "${BIN}" "target/pgo-data"
+
+          SYSROOT="$(rustc --print sysroot)"
+          HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+          LLVM_PROFDATA=""
+          for candidate in \
+            "${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin/llvm-profdata" \
+            "${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin/llvm-profdata.exe"; do
+            if [ -x "${candidate}" ] || [ -f "${candidate}" ]; then
+              LLVM_PROFDATA="${candidate}"
+              break
+            fi
+          done
+          if [ -z "${LLVM_PROFDATA}" ]; then
+            LLVM_PROFDATA="$(command -v llvm-profdata || true)"
+          fi
+          if [ -z "${LLVM_PROFDATA}" ]; then
+            echo "error: llvm-profdata not found under ${SYSROOT}/lib/rustlib/${HOST_TRIPLE}/bin" >&2
             exit 1
           fi
 
-      - name: install rust toolchain
-        uses: actions-rust-lang/setup-rust-toolchain@v1.15.2
-        with:
-          target: ${{ matrix.target }}
+          "${LLVM_PROFDATA}" merge -o target/pgo-data/merged.profdata target/pgo-data/*.profraw
+          ls -lh target/pgo-data/merged.profdata
+          rm -rf target/pgo-gen
 
-      - name: install zig
-        if: matrix.build_tool == 'zigbuild'
-        uses: mlugg/setup-zig@v2
-        with:
-          version: 0.15.2
-
-      - name: install cargo-zigbuild
-        if: matrix.build_tool == 'zigbuild'
-        uses: taiki-e/install-action@cargo-zigbuild
-
-      - name: build
+      - name: build PGO-optimized release binary
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: |
-          if [ "${{ matrix.build_tool }}" = "zigbuild" ]; then
-            cargo zigbuild --release --locked --all-features --target ${{ matrix.target }}
-          else
-            cargo build --release --locked --all-features --target ${{ matrix.target }}
+          set -euo pipefail
+          EXTRA_FLAGS=""
+          if [ "${IS_MUSL}" = "true" ]; then
+            EXTRA_FLAGS="-C target-feature=+crt-static"
+          fi
+          RUSTFLAGS="${EXTRA_FLAGS} -Cprofile-use=target/pgo-data/merged.profdata" \
+            cargo build --release --locked --all-features --target "${TARGET}"
+          rm -rf target/pgo-data
+
+      - name: verify binary and package artifacts
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          ARTIFACT_SUFFIX: ${{ matrix.artifact_suffix }}
+          STATIC_NAME: ${{ matrix.static_name }}
+          IS_MUSL: ${{ matrix.is_musl }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/${ARTIFACT_NAME}"
+
+          if [ "${IS_MUSL}" = "true" ]; then
+            file "${BIN}"
+            if ldd "${BIN}" 2>&1 | grep -q '=>'; then
+              echo "error: expected statically linked musl binary, got dynamic dependencies:" >&2
+              ldd "${BIN}" >&2
+              exit 1
+            fi
           fi
 
-      - name: smoke test
-        if: matrix.smoke_test
-        shell: bash
-        run: |
-          ./target/${{ matrix.target }}/release/${{ matrix.artifact_name }} -n null > /dev/null
+          "${BIN}" --version | grep -F "${VERSION}"
+          test "$("${BIN}" -n '1 + 1' | tr -d '\r')" = "2"
+          test "$("${BIN}" -n --starlark '1 + 2' | tr -d '\r')" = "3"
 
-      - name: prepare artifact
-        shell: bash
-        run: |
-          cd target/${{ matrix.target }}/release
+          STAGE="dist/stage"
+          rm -rf dist
+          mkdir -p "${STAGE}/completions"
+          cp "${BIN}" "${STAGE}/${ARTIFACT_NAME}"
+          for doc in LICENSE README.md CHANGELOG.md; do
+            if [ -f "${doc}" ]; then
+              cp "${doc}" "${STAGE}/"
+            fi
+          done
+
+          "${BIN}" --generate-completions bash > "${STAGE}/completions/aq.bash"
+          "${BIN}" --generate-completions fish > "${STAGE}/completions/aq.fish"
+          "${BIN}" --generate-completions zsh > "${STAGE}/completions/_aq"
+
           if [ "${{ runner.os }}" = "Windows" ]; then
-            7z a ../../../aq-${{ matrix.artifact_suffix }}.zip ${{ matrix.artifact_name }}
+            (cd "${STAGE}" && 7z a "../aq-${ARTIFACT_SUFFIX}.zip" .)
           else
-            tar czf ../../../aq-${{ matrix.artifact_suffix }}.tar.gz ${{ matrix.artifact_name }}
+            chmod +x "${STAGE}/${ARTIFACT_NAME}"
+            tar -C "${STAGE}" -czf "dist/aq-${ARTIFACT_SUFFIX}.tar.gz" .
+          fi
+          ls -lh dist/aq-*
+
+          if [ -n "${STATIC_NAME}" ]; then
+            mkdir -p dist/static
+            cp "${BIN}" "dist/static/${STATIC_NAME}"
+            chmod +x "dist/static/${STATIC_NAME}"
+            ls -lh "dist/static/${STATIC_NAME}"
           fi
 
-      - name: upload artifact
+      - name: upload release archive
         uses: actions/upload-artifact@v6
         with:
-          name: aq-${{ matrix.artifact_suffix }}
-          path: aq-${{ matrix.artifact_suffix }}.*
+          name: release-${{ matrix.artifact_suffix }}
+          path: dist/aq-${{ matrix.artifact_suffix }}.*
+          if-no-files-found: error
+
+      - name: upload standalone binary
+        if: matrix.static_name != ''
+        uses: actions/upload-artifact@v6
+        with:
+          name: static-${{ matrix.static_name }}
+          path: dist/static/${{ matrix.static_name }}
+          if-no-files-found: error
 
   release:
-    name: publish release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    name: publish github release
+    needs: [prepare, build]
+    if: needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: download artifacts
+      - name: checkout
+        uses: actions/checkout@v6.0.1
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: download release archives
         uses: actions/download-artifact@v6
         with:
-          path: artifacts
+          path: release-files
+          pattern: release-*
+          merge-multiple: true
 
-      - name: flatten files
+      - name: download standalone binaries
+        uses: actions/download-artifact@v6
+        with:
+          path: release-files
+          pattern: static-*
+          merge-multiple: true
+
+      - name: stage binaries and generate SHA256SUMS.txt
+        shell: bash
         run: |
-          mkdir release-files
-          find artifacts -type f -name 'aq-*' -exec mv {} release-files/ \;
+          set -euo pipefail
+          chmod +x \
+            release-files/aq-x86_64-linux \
+            release-files/aq-aarch64-linux \
+            release-files/aq-aarch64-darwin
+          (
+            cd release-files
+            sha256sum aq-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
 
-      - name: upload to release
+      - name: extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["TAG"]
+          version = os.environ["VERSION"]
+          changelog_path = pathlib.Path("CHANGELOG.md")
+          notes = ""
+          if changelog_path.is_file():
+              text = changelog_path.read_text(encoding="utf-8")
+              pattern = re.compile(
+                  rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)",
+                  re.MULTILINE | re.DOTALL,
+              )
+              match = pattern.search(text)
+              if match:
+                  notes = match.group(1).strip()
+
+          if not notes:
+              notes = f"Release `{tag}` of `aq`."
+
+          pathlib.Path("release-notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+          cat release-notes.md
+
+      - name: publish release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.prepare.outputs.tag }}
+          name: aq ${{ needs.prepare.outputs.tag }}
+          body_path: release-notes.md
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.prerelease != 'true' }}
+          generate_release_notes: false
           files: release-files/*
-          tag_name: ${{ github.ref_name }}
-          make_latest: true
-          generate_release_notes: true

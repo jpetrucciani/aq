@@ -3,10 +3,10 @@
 `aq` has three Starlark entry points:
 
 - `aq --starlark 'EXPR'`
-- `aq --starlark-file path/to/script.star`
-- `aq -P`
+- `aq -F path/to/script.star` (`--starlark-file`)
+- `aq -P` (`--starlark-repl`)
 
-Inline mode evaluates a Starlark expression with `data` bound to the current input value. File mode executes the file and requires `main(data)`.
+Inline mode evaluates a Starlark expression with `data` bound to the current input value. File mode executes the file and requires `main(data)`. Both inline and file modes also support `-i/--in-place` and `-e/--exit-status`; Starlark modes reject jq query variable flags (`--arg*`, `--rawfile`, `--slurpfile`), `-f/--from-file`, `-L/--library-path`, `--line-stream`, and `--explain` (and `-P` also rejects `-i` and `-e`).
 
 For arbitrary no-input Starlark evaluation, use `-n`:
 
@@ -139,7 +139,7 @@ To explore piped input interactively:
 cat config.json | aq -P
 ```
 
-In that shape, `aq` reads `config.json` from stdin first, binds it to `data`, then switches REPL command input to the controlling terminal.
+In that shape, `aq` reads `config.json` from stdin first, binds it to `data`, then switches REPL command input to the controlling terminal in basic line-buffered mode (pass a file path instead of piping stdin if you want full reedline editing, arrow-key history, and Tab completion).
 
 When the REPL starts on a real terminal, it prints a short session banner with the current `data` shape, detected input format, output format, enabled capability groups, and the main discovery hints.
 
@@ -173,9 +173,9 @@ For input-aware inspection, the useful top-level anchors are:
 - `None`, `True`, `False`
   Standard Starlark literals, available in the REPL like any other Starlark module.
 - `aq.format()`
-  The detected input format for the current document, or `"mixed"` when slurping heterogeneous inputs.
+  The detected input format for the current document, `"mixed"` when slurping heterogeneous inputs, or `None` when no input was loaded (e.g. `-n -P`).
 - `aq.base_dir()`
-  The current filesystem base directory for relative Starlark path operations.
+  The current filesystem base directory for relative Starlark path operations (requires `--starlark-filesystem`).
 
 Starlark is restricted by default. These capabilities are opt-in:
 
@@ -189,10 +189,7 @@ Starlark is restricted by default. These capabilities are opt-in:
 `aq` currently embeds Meta's Rust `starlark` crate. That is an implementation
 choice, not a public API promise.
 
-For v1, the supported contract is the CLI behavior documented here: the
-available `aq.*` helpers, the capability flags, and the data model visible to
-Starlark scripts. Internal embedding details may change later if a different
-engine or integration shape becomes a better fit.
+The supported contract is the CLI behavior documented here: the available `aq.*` helpers, the capability flags, and the data model visible to Starlark scripts. Internal embedding details may change later if a different engine or integration shape becomes a better fit.
 
 ## Support Snapshot
 
@@ -209,6 +206,10 @@ engine or integration shape becomes a better fit.
 The easiest way to read the helper surface is by group, not by a flat `dir(aq)` dump.
 
 ## Helper Reference
+
+::: tip Keyword-only optional arguments
+All optional parameters with default values in `aq.*` helpers are **keyword-only** (`*, ...` in `:doc` signatures). For example, call `aq.list_dir(path = "sub")` or `aq.merge(a, b, deep = True)` rather than passing optional parameters positionally.
+:::
 
 ### Type Conventions
 
@@ -231,9 +232,9 @@ The easiest way to read the helper surface is by group, not by a flat `dir(aq)` 
 
 | Helper                                           | Inputs                                              | Returns  | Notes                                                                                   |
 | ------------------------------------------------ | --------------------------------------------------- | -------- | --------------------------------------------------------------------------------------- |
-| `aq.format()`                                    | none                                                | `string` | Current detected input format, or `"mixed"` when `--slurp` loaded heterogeneous inputs. |
-| `aq.query_all(filter, value)`                    | `filter: string`, `value: value`                    | `values` | Runs an `aq` query and returns the full result stream.                                  |
-| `aq.query_one(filter, value)`                    | `filter: string`, `value: value`                    | `value`  | Requires exactly one result.                                                            |
+| `aq.format()`                                    | none                                                | `string \| None` | Current detected input format, `"mixed"` when `--slurp` loaded heterogeneous inputs, or `None` with no input. |
+| `aq.query_all(filter, value)`                    | `filter: string`, `value: value`                    | `values`         | Runs an `aq` query and returns the full result stream. Inherits the active Starlark capability gates (e.g. `env` requires `--starlark-environment`). |
+| `aq.query_one(filter, value)`                    | `filter: string`, `value: value`                    | `value`          | Requires exactly one result. Inherits active Starlark capability gates. |
 | `aq.parse(text, format)`                         | `text: string`, `format: string`                    | `value`  | Parses one text payload using `aq`'s normal collapse rules.                             |
 | `aq.parse_all(text, format)`                     | `text: string`, `format: string`                    | `values` | Always returns every parsed document.                                                   |
 | `aq.render(value, format, compact = False)`      | `value: value`, `format: string`, `compact: bool`   | `string` | Renders one value to text.                                                              |
@@ -316,7 +317,7 @@ These require `--starlark-filesystem` or `--starlark-unsafe`.
 `--starlark-filesystem` grants unrestricted filesystem access with the permissions of the `aq` process. There is no sandbox or path jail: absolute paths and `..` work for reads, writes, renames, and recursive `aq.remove(...)`. Only enable it for scripts you trust.
 :::
 
-In `--starlark-file` mode, relative `aq.read*` paths and `load("...")` resolve against the script file directory. Inline `--starlark` mode resolves them against the current working directory.
+In `-F`/`--starlark-file` mode, all relative filesystem paths (`aq.read*`, `aq.write*`, `aq.glob`, `aq.stat`, `aq.remove`, `load("...")`, etc.) resolve against the script file's directory. Inline `--starlark` and REPL modes resolve them against the current working directory.
 
 | Helper | Inputs | Returns | Notes |
 | --- | --- | --- | --- |
@@ -362,8 +363,8 @@ These stay gated behind explicit flags even though `dir(aq)` will still show the
 | Helper | Requires | Inputs | Returns | Notes |
 | --- | --- | --- | --- | --- |
 | `aq.env(name)` | `--starlark-environment` | `string` | `string \| None` | Reads one environment variable. |
-| `aq.timestamp()` | `--starlark-time` | none | `datetime` | Current UTC datetime. |
-| `aq.now()` | `--starlark-time` | none | `datetime` | Alias-style current UTC datetime helper. |
+| `aq.timestamp()` | `--starlark-time` | none | `int` | Current UTC Unix epoch timestamp in seconds. |
+| `aq.now()` | `--starlark-time` | none | `datetime` | Current UTC datetime value. |
 | `aq.today()` | `--starlark-time` | none | `date` | Current UTC date. |
 | all restricted groups | `--starlark-unsafe` | n/a | n/a | Enables filesystem, environment, and time helpers at once. |
 
@@ -413,21 +414,16 @@ The practical rule is:
 - use `aq.write*` or `aq.rewrite_text*` for filesystem side effects
 - use `--slurp` when the Starlark logic wants the whole batch at once
 
-Restricted helpers:
-
-- `aq.env(name)`
-- `aq.timestamp()`
-- `aq.now()`
-- `aq.today()`
-
 ## Examples
 
-The full runnable catalog lives in `examples/starlark/README.md` in the repo root. That is the best place to browse copy-pasteable commands.
+The full runnable catalog lives in [`examples/starlark/README.md`](https://github.com/jpetrucciani/aq/blob/main/examples/starlark/README.md) in the repo root. That is the best place to browse copy-pasteable commands.
 
 The examples roughly break down like this:
 
-- Query and transform:
-  `users_over_30.star`, `manifest_summary.star`, `embedded_config.star`, `merge_overlay.star`
+- Query, diff, and config generation:
+  `users_over_30.star`, `manifest_summary.star`, `embedded_config.star`, `merge_overlay.star`, `generate_app_toml.star`, `config_drift_diff.star`, `k8s_env_matrix.star`
+- Operations, release, and SLO reporting (`-o table`):
+  `release_train_audit.star`, `incident_slo_report.star`
 - Temporal values:
   `shift_release_window.star`, `calendar_rollup.star`, `time_snapshot.star`
 - Cleanup and structured redaction:
@@ -512,7 +508,7 @@ host = "db.internal"
 pool = 16
 ```
 
-For the broader command catalog, see `examples/starlark/README.md` in the repo root.
+For the broader command catalog, see [`examples/starlark/README.md`](https://github.com/jpetrucciani/aq/blob/main/examples/starlark/README.md) in the repo root.
 
 Current limits:
 

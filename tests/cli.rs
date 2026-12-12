@@ -2778,6 +2778,159 @@ fn supports_starlark_example_script_sanitize_contacts() {
 }
 
 #[test]
+fn supports_starlark_example_script_release_train_audit() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "--starlark-file",
+            example_path("release_train_audit.star")
+                .to_str()
+                .expect("example path should be utf8"),
+            "--output-format",
+            "json",
+            "--compact",
+            example_path("data/services.toml")
+                .to_str()
+                .expect("fixture path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout should parse");
+    let rows = parsed.as_array().expect("rows should be array");
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0]["service"], "auth-gateway");
+    assert_eq!(rows[0]["status"], "current");
+    assert_eq!(rows[0]["stale"], false);
+    assert_eq!(rows[1]["service"], "billing-worker");
+    assert_eq!(rows[1]["status"], "minor-behind");
+    assert_eq!(rows[1]["stale"], true);
+    assert_eq!(rows[2]["service"], "search-indexer");
+    assert_eq!(rows[2]["status"], "major-behind");
+    assert_eq!(rows[3]["service"], "edge-proxy");
+    assert_eq!(rows[3]["status"], "ahead");
+}
+
+#[test]
+fn supports_starlark_example_script_config_drift_diff() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "-s",
+            "--starlark-file",
+            example_path("config_drift_diff.star")
+                .to_str()
+                .expect("example path should be utf8"),
+            "--output-format",
+            "json",
+            "--compact",
+            example_path("data/env_base.yaml")
+                .to_str()
+                .expect("fixture path should be utf8"),
+            example_path("data/env_prod.yaml")
+                .to_str()
+                .expect("fixture path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout should parse");
+    assert!(parsed["summary"]["added"].as_u64().unwrap_or(0) >= 1);
+    assert!(parsed["summary"]["changed"].as_u64().unwrap_or(0) >= 1);
+    assert!(
+        !stdout.contains("super-secret") && !stdout.contains("prod-token"),
+        "secrets should be redacted in diff output: {stdout}"
+    );
+    assert!(
+        stdout.contains("<redacted>"),
+        "diff output should mark redacted secret values: {stdout}"
+    );
+}
+
+#[test]
+fn supports_starlark_example_script_incident_slo_report() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "-s",
+            "--starlark-file",
+            example_path("incident_slo_report.star")
+                .to_str()
+                .expect("example path should be utf8"),
+            "--output-format",
+            "json",
+            "--compact",
+            example_path("data/incidents.csv")
+                .to_str()
+                .expect("fixture path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout should parse");
+    let rows = parsed.as_array().expect("rows should be array");
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[0]["service"], "auth-gateway");
+    assert_eq!(rows[0]["slo_breached"], false);
+    assert_eq!(rows[1]["service"], "checkout-api");
+    assert_eq!(rows[1]["sev1"], 2);
+    assert_eq!(rows[1]["slo_breached"], true);
+    assert_eq!(rows[2]["service"], "search-indexer");
+    assert_eq!(rows[2]["slo_breached"], true);
+}
+
+#[test]
+fn supports_starlark_example_script_k8s_env_matrix() {
+    if skip_if_starlark_unavailable() {
+        return;
+    }
+    let output = run_aq(
+        &[
+            "--starlark-file",
+            example_path("k8s_env_matrix.star")
+                .to_str()
+                .expect("example path should be utf8"),
+            "--output-format",
+            "json",
+            "--compact",
+            example_path("data/service_matrix.json")
+                .to_str()
+                .expect("fixture path should be utf8"),
+        ],
+        None,
+    );
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be utf8");
+    let parsed: serde_json::Value =
+        serde_json::from_str(stdout.trim()).expect("stdout should parse");
+    let plan = parsed.as_array().expect("plan should be array");
+    assert_eq!(plan.len(), 2);
+    assert_eq!(plan[0]["env"], "dev");
+    assert_eq!(plan[1]["env"], "prod");
+    assert!(plan[1]["manifest"]["metadata"]["uid"].is_null());
+    assert_eq!(
+        plan[1]["manifest"]["metadata"]["annotations"]["aq.dev/config-sha"],
+        plan[1]["config_sha"]
+    );
+    assert!(plan[1]["apply_cmd"]
+        .as_str()
+        .expect("apply_cmd should be string")
+        .starts_with("kubectl -n "));
+}
+
+#[test]
 fn generates_bash_completions() {
     let output = run_aq(&["--generate-completions", "bash"], None);
     assert!(output.status.success());

@@ -59,8 +59,9 @@ fn colorize_json(text: &str) -> String {
                 index += 4;
             }
             _ => {
-                out.push(bytes[index] as char);
-                index += 1;
+                let ch = text[index..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                index += ch.len_utf8();
             }
         }
     }
@@ -263,8 +264,9 @@ fn colorize_plain_scalar_text(text: &str) -> String {
                 index = end;
             }
             _ => {
-                out.push(bytes[index] as char);
-                index += 1;
+                let ch = text[index..].chars().next().unwrap_or('\0');
+                out.push(ch);
+                index += ch.len_utf8();
             }
         }
     }
@@ -429,4 +431,16 @@ fn find_yaml_key_colon(text: &str) -> Option<usize> {
         index += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_utf8_in_unquoted_yaml_scalars() {
+        let colored = colorize("name: café\ncity: 東京\n", Format::Yaml);
+        assert!(colored.contains("café"), "got: {colored:?}");
+        assert!(colored.contains("東京"), "got: {colored:?}");
+    }
 }

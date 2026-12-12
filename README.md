@@ -15,12 +15,9 @@ It currently supports:
 
 ## Install
 
-- Release artifacts:
-  tagged releases publish Linux musl `x86_64` and `aarch64`, macOS `aarch64`, and Windows `x86_64` binaries.
-- Nix:
-  `nix-build -A bin` builds a static Linux binary into `./result/bin/aq`.
-- Cargo:
-  `cargo install --git https://github.com/jpetrucciani/aq`
+- **Release binaries:** tagged [GitHub Releases](https://github.com/jpetrucciani/aq/releases) publish static Linux musl `x86_64` and `aarch64`, macOS `aarch64`, and Windows `x86_64` executables.
+- **Cargo:** `cargo install --git https://github.com/jpetrucciani/aq` (add `--no-default-features` for a smaller jq-only build without Starlark).
+- **Nix:** `nix-build -A bin` builds a static Linux binary into `./result/bin/aq`.
 
 ## Quick Start
 

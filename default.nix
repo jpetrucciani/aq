@@ -1,9 +1,9 @@
 { pkgs ? import
     (fetchTarball {
       # nixup: pin=jpetrucciani/nix;
-      name = "jpetrucciani-2026-09-23";
-      url = "https://github.com/jpetrucciani/nix/archive/72acc6ff8c8c7b6df151e40b4e1b4214621f6291.tar.gz";
-      sha256 = "1673afl6l07wjr43xr691d43fpvy2032ilg6c52w3143y2fz821b";
+      name = "jpetrucciani-2026-12-11";
+      url = "https://github.com/jpetrucciani/nix/archive/40cbc56e08c5c60de1afa3ddbd318e4eea70926d.tar.gz";
+      sha256 = "0b55vs5c04r4xynks7wvl8jgq03mmmr3wd46f1rf1wqvi40w511w";
     })
     { overlays = [ rustOverlay ]; }
 , rustOverlay ? import
@@ -31,7 +31,7 @@ let
     rustc = rust;
   };
 
-  mingw = pkgs.pkgsCross.mingwW64;
+  mingw = pkgs.pkgsCross.mingw-msvcrt-x86_64;
 
   scripts = with pkgs; {
     fmt = writers.writeBashBin "fmt" ''
@@ -113,7 +113,7 @@ let
       bench() {
         local name="$1"; shift
         echo "== $name" >&2
-        hyperfine --warmup 1 --runs "$runs" --style basic --sort mean-time \
+        hyperfine --warmup 1 --runs "$runs" --style basic \
           --export-markdown "$parts/$name.md" --export-json "$parts/$name.json" "$@" >&2
         printf '### %s\n\n' "$name" >> "$parts/report.md"
         cat "$parts/$name.md" >> "$parts/report.md"
@@ -124,25 +124,25 @@ let
       bench startup -N \
         -n aq "$aq -n 1" -n jq "jq -n 1" -n gojq "gojq -n 1" -n jaq "jaq -n 1" \
         -n yq "yq -n 1"
-      bench jsonl-select \
+      bench jsonl-select -S \
         -n aq "$aq -c 'select(.age > 85) | .id' $jsonl" \
         -n jq "jq -c 'select(.age > 85) | .id' $jsonl" \
         -n gojq "gojq -c 'select(.age > 85) | .id' $jsonl" \
         -n jaq "jaq -c 'select(.age > 85) | .id' $jsonl" \
         -n mlr "mlr --ijsonl --ojsonl filter '\$age > 85' then cut -f id $jsonl"
-      bench json-to-yaml \
+      bench json-to-yaml -S \
         -n aq "$aq -o yaml . $json" \
         -n yq "yq -p json -o yaml . $json" \
         -n dasel "dasel -i json -o yaml < $json"
-      bench yaml-to-json \
+      bench yaml-to-json -S \
         -n aq "$aq -o json . $yaml" \
         -n yq "yq -p yaml -o json . $yaml" \
         -n dasel "dasel -i yaml -o json < $yaml"
-      bench toml-to-json \
+      bench toml-to-json -S \
         -n aq "$aq -o json . $toml" \
         -n yq "yq -p toml -o json . $toml" \
         -n dasel "dasel -i toml -o json < $toml"
-      bench csv-to-json \
+      bench csv-to-json -S \
         -n aq "$aq -o json . $csv" \
         -n mlr "mlr --icsv --ojson cat $csv" \
         -n yq "yq -p csv -o json . $csv" \
@@ -187,8 +187,10 @@ let
     time
     yq-go
     zig
-    mingw.stdenv.cc
-    # mingw.windows.pthreads
+    # mingw.stdenv.cc is intentionally omitted from packages so its Nix
+    # setup hook does not pollute NIX_LDFLAGS with Windows libm.a (which
+    # breaks native Linux rust-lld linking). Cross-compilation env vars
+    # below reference its store path directly.
   ] ++ builtins.attrValues scripts;
 
   shell = pkgs.mkShellNoCC {
@@ -201,6 +203,9 @@ let
       export CC_x86_64_pc_windows_gnu="${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc"
       export CXX_x86_64_pc_windows_gnu="${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-g++"
       export AR_x86_64_pc_windows_gnu="${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-ar"
+      export PATH="${mingw.stdenv.cc.bintools.bintools_bin}/bin:$PATH"
+      export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER="${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc"
+      export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_RUSTFLAGS="-L native=${mingw.windows.pthreads}/lib -L native=${mingw.windows.mcfgthreads}/lib -C link-arg=-l:libmcfgthread.a -C link-arg=-l:libssp.a -C link-arg=-lntdll -C link-arg=-ladvapi32 -C link-arg=-lmsvcrt -C link-arg=-lkernel32"
     '';
   };
 

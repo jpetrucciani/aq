@@ -1,0 +1,13 @@
+service:
+  name: checkout-api
+  replicas: 2
+  timeout_ms: 1500
+  features:
+    canary: false
+    idempotency: true
+database:
+  host: db-staging.internal
+  pool_size: 16
+  password: staging-secret-value
+logging:
+  level: debug

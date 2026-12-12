@@ -5,20 +5,21 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use clap::ValueEnum;
-use serde::ser::{Error as _, SerializeMap, SerializeSeq};
-use serde::{Serialize, Serializer};
 
 use crate::error::AqError;
 use crate::value::{
-    integral_float, parse_json_documents, parse_json_str, render_json_float, JsonDocumentReader,
-    Value, JSON_DEPTH_LIMIT_MESSAGE,
+    integral_float, looks_like_yaml_core_number, parse_json_documents, parse_json_str,
+    parse_json_str_projected, render_json_float, JsonDocumentReader, Value,
+    JSON_DEPTH_LIMIT_MESSAGE, JSON_ESCAPE_BYTE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum Format {
     Json,
+    #[value(alias = "ndjson")]
     Jsonl,
     Toml,
+    #[value(alias = "yml")]
     Yaml,
     Csv,
     Tsv,
@@ -182,6 +183,25 @@ enum Documents {
         end: usize,
         line_number: usize,
     },
+    /// CSV rows in `offset..end` of `text`, parsed on demand and splittable
+    /// at unquoted record boundaries.
+    Csv {
+        text: Arc<String>,
+        offset: usize,
+        end: usize,
+        coercion: TabularCoercion,
+        last_width: usize,
+    },
+    /// TSV rows in `offset..end` of `text`, parsed on demand and splittable
+    /// at every newline.
+    Tsv {
+        text: Arc<String>,
+        offset: usize,
+        end: usize,
+        line_number: usize,
+        coercion: TabularCoercion,
+        last_width: usize,
+    },
 }
 
 impl Documents {
@@ -206,8 +226,7 @@ impl Documents {
                     return None;
                 }
                 let start = *offset;
-                let end = text[start..*chunk_end]
-                    .find('\n')
+                let end = memchr::memchr(b'\n', &text.as_bytes()[start..*chunk_end])
                     .map_or(*chunk_end, |index| start + index);
                 *offset = end + 1;
                 *line_number += 1;
@@ -224,14 +243,71 @@ impl Documents {
                         }),
                 );
             },
+            Documents::Csv {
+                text,
+                offset,
+                end,
+                coercion,
+                last_width,
+            } => parse_next_csv_row(text, offset, *end, *coercion, last_width),
+            Documents::Tsv {
+                text,
+                offset,
+                end,
+                line_number,
+                coercion,
+                last_width,
+            } => parse_next_tsv_row(text, offset, *end, line_number, *coercion, last_width),
         }
+    }
+
+    fn next_value_projected<S: AsRef<str>>(
+        &mut self,
+        allowed_keys: Option<&[S]>,
+    ) -> Option<Result<(Value, usize), AqError>> {
+        let Some(keys) = allowed_keys else {
+            return self.next_value();
+        };
+        if let Documents::Jsonl {
+            text,
+            offset,
+            end: chunk_end,
+            line_number,
+        } = self
+        {
+            loop {
+                if *offset >= *chunk_end {
+                    return None;
+                }
+                let start = *offset;
+                let end = memchr::memchr(b'\n', &text.as_bytes()[start..*chunk_end])
+                    .map_or(*chunk_end, |index| start + index);
+                *offset = end + 1;
+                *line_number += 1;
+                let line = text[start..end].trim();
+                if line.is_empty() {
+                    continue;
+                }
+                return Some(
+                    parse_json_str_projected(line, keys)
+                        .map(|value| (value, end - start))
+                        .map_err(|error| AqError::ParseInput {
+                            format: "jsonl",
+                            message: format!("line {line_number}: {error}"),
+                        }),
+                );
+            }
+        }
+        self.next_value()
     }
 
     fn into_text(self) -> Option<String> {
         match self {
             Documents::Parsed(..) => None,
             Documents::Json(reader) => Some(reader.into_text()),
-            Documents::Jsonl { text, .. } => {
+            Documents::Jsonl { text, .. }
+            | Documents::Csv { text, .. }
+            | Documents::Tsv { text, .. } => {
                 Some(Arc::try_unwrap(text).unwrap_or_else(|text| (*text).clone()))
             }
         }
@@ -301,7 +377,7 @@ impl DocumentReader {
         if !raw_input {
             if let Some(format) = streaming_format(path, &bytes, override_format, detect_conflicts)
             {
-                match Self::open_streaming(bytes, format)? {
+                match Self::open_streaming(bytes, format, tabular_coercion)? {
                     Ok(reader) => return Ok(reader),
                     Err(unread) => bytes = unread,
                 }
@@ -327,7 +403,11 @@ impl DocumentReader {
     /// Starts reading `bytes` as `format`. Hands the bytes back when the first
     /// value does not parse, so the caller can fall back to whole-input
     /// detection and its error messages.
-    fn open_streaming(bytes: Vec<u8>, format: Format) -> Result<Result<Self, Vec<u8>>, AqError> {
+    fn open_streaming(
+        bytes: Vec<u8>,
+        format: Format,
+        tabular_coercion: TabularCoercion,
+    ) -> Result<Result<Self, Vec<u8>>, AqError> {
         let text = match String::from_utf8(bytes) {
             Ok(text) => text,
             Err(error) => return Ok(Err(error.into_bytes())),
@@ -339,6 +419,21 @@ impl DocumentReader {
                 text: Arc::new(text),
                 offset: bom_len,
                 line_number: 0,
+            },
+            Format::Csv => Documents::Csv {
+                end: text.len(),
+                text: Arc::new(text),
+                offset: bom_len,
+                coercion: tabular_coercion,
+                last_width: 0,
+            },
+            Format::Tsv => Documents::Tsv {
+                end: text.len(),
+                text: Arc::new(text),
+                offset: bom_len,
+                line_number: 0,
+                coercion: tabular_coercion,
+                last_width: 0,
             },
             _ => {
                 let mut text = text;
@@ -384,60 +479,221 @@ impl DocumentReader {
         self.source.as_deref()
     }
 
-    /// Whether this is JSONL input that `split_jsonl` can divide.
-    pub fn is_jsonl(&self) -> bool {
-        matches!(self.documents, Documents::Jsonl { .. })
+    /// Whether this input can be split into independent parallel chunks.
+    pub fn is_parallel_splittable(&self) -> bool {
+        matches!(
+            self.documents,
+            Documents::Jsonl { .. } | Documents::Csv { .. } | Documents::Tsv { .. }
+        )
     }
 
     /// The bytes of input not yet read.
     pub fn remaining_len(&self) -> usize {
         match &self.documents {
-            Documents::Jsonl { offset, end, .. } => end.saturating_sub(*offset),
+            Documents::Jsonl { offset, end, .. }
+            | Documents::Csv { offset, end, .. }
+            | Documents::Tsv { offset, end, .. } => end.saturating_sub(*offset),
             Documents::Json(_) | Documents::Parsed(..) => 0,
         }
     }
 
-    /// Splits JSONL input into readers over runs of whole lines of about
-    /// `chunk_len` bytes, which together yield what this reader would, in
-    /// order. Other inputs come back as a single reader.
-    pub fn split_jsonl(self, chunk_len: usize) -> Vec<DocumentReader> {
-        let Documents::Jsonl {
-            text,
-            offset,
-            end,
-            line_number,
-        } = self.documents
-        else {
-            return vec![self];
-        };
-        let mut readers = Vec::new();
-        let mut start = offset;
-        let mut first_line = line_number;
-        let mut peeked = self.peeked;
-        while start < end || peeked.is_some() {
-            let target = start.saturating_add(chunk_len.max(1)).min(end);
-            let chunk_end = match text[target..end].find('\n') {
-                Some(index) if target < end => target + index + 1,
-                _ => end,
-            };
-            readers.push(DocumentReader {
+    /// Splits JSONL, CSV, or TSV input into readers over runs of whole records
+    /// of about `chunk_len` bytes, which together yield what this reader would,
+    /// in order. Other inputs come back as a single reader.
+    pub fn split_parallel(self, chunk_len: usize) -> Vec<DocumentReader> {
+        let step = chunk_len.max(1);
+        match self.documents {
+            Documents::Jsonl {
+                text,
+                offset,
+                end,
+                line_number,
+            } => {
+                let bytes = text.as_bytes();
+                let mut readers = Vec::new();
+                let mut start = offset;
+                let mut first_line = line_number;
+                let mut peeked = self.peeked;
+                while start < end || peeked.is_some() {
+                    let target = start.saturating_add(step).min(end);
+                    let chunk_end = if target < end {
+                        memchr::memchr(b'\n', &bytes[target..end])
+                            .map_or(end, |index| target + index + 1)
+                    } else {
+                        end
+                    };
+                    readers.push(DocumentReader {
+                        format: self.format,
+                        source: self.source.clone(),
+                        peeked: peeked.take(),
+                        documents: Documents::Jsonl {
+                            text: Arc::clone(&text),
+                            offset: start,
+                            end: chunk_end,
+                            line_number: first_line,
+                        },
+                    });
+                    first_line += memchr::memchr_iter(b'\n', &bytes[start..chunk_end]).count();
+                    start = chunk_end;
+                }
+                readers
+            }
+            Documents::Tsv {
+                text,
+                offset,
+                end,
+                line_number,
+                coercion,
+                last_width,
+            } => {
+                let bytes = text.as_bytes();
+                let mut readers = Vec::new();
+                let mut start = offset;
+                let mut first_line = line_number;
+                let mut peeked = self.peeked;
+                while start < end || peeked.is_some() {
+                    let target = start.saturating_add(step).min(end);
+                    let chunk_end = if target < end {
+                        memchr::memchr(b'\n', &bytes[target..end])
+                            .map_or(end, |index| target + index + 1)
+                    } else {
+                        end
+                    };
+                    readers.push(DocumentReader {
+                        format: self.format,
+                        source: self.source.clone(),
+                        peeked: peeked.take(),
+                        documents: Documents::Tsv {
+                            text: Arc::clone(&text),
+                            offset: start,
+                            end: chunk_end,
+                            line_number: first_line,
+                            coercion,
+                            last_width,
+                        },
+                    });
+                    first_line += memchr::memchr_iter(b'\n', &bytes[start..chunk_end]).count();
+                    start = chunk_end;
+                }
+                readers
+            }
+            Documents::Csv {
+                text,
+                offset,
+                end,
+                coercion,
+                last_width,
+            } => {
+                let bytes = text.as_bytes();
+                if offset >= end || memchr::memchr(b'\n', &bytes[offset..end]).is_none() {
+                    return vec![DocumentReader {
+                        format: self.format,
+                        source: self.source,
+                        peeked: self.peeked,
+                        documents: Documents::Csv {
+                            text,
+                            offset,
+                            end,
+                            coercion,
+                            last_width,
+                        },
+                    }];
+                }
+                let mut readers = Vec::new();
+                let mut peeked = self.peeked;
+                if memchr::memchr(b'"', &bytes[offset..end]).is_none() {
+                    // No quotes anywhere in the remaining CSV: every '\n' ends a record.
+                    let mut start = offset;
+                    while start < end || peeked.is_some() {
+                        let target = start.saturating_add(step).min(end);
+                        let chunk_end = if target < end {
+                            memchr::memchr(b'\n', &bytes[target..end])
+                                .map_or(end, |index| target + index + 1)
+                        } else {
+                            end
+                        };
+                        readers.push(DocumentReader {
+                            format: self.format,
+                            source: self.source.clone(),
+                            peeked: peeked.take(),
+                            documents: Documents::Csv {
+                                text: Arc::clone(&text),
+                                offset: start,
+                                end: chunk_end,
+                                coercion,
+                                last_width,
+                            },
+                        });
+                        start = chunk_end;
+                    }
+                } else {
+                    // Quotes present: scan quote parity so we only split at unquoted newlines.
+                    let mut start = offset;
+                    let mut next_target = start.saturating_add(step).min(end);
+                    let mut in_quotes = false;
+                    let mut pos = offset;
+                    while pos < end {
+                        let Some(rel) = memchr::memchr2(b'"', b'\n', &bytes[pos..end]) else {
+                            break;
+                        };
+                        let idx = pos + rel;
+                        if bytes[idx] == b'"' {
+                            in_quotes = !in_quotes;
+                        } else if !in_quotes && idx + 1 >= next_target {
+                            let chunk_end = idx + 1;
+                            readers.push(DocumentReader {
+                                format: self.format,
+                                source: self.source.clone(),
+                                peeked: peeked.take(),
+                                documents: Documents::Csv {
+                                    text: Arc::clone(&text),
+                                    offset: start,
+                                    end: chunk_end,
+                                    coercion,
+                                    last_width,
+                                },
+                            });
+                            start = chunk_end;
+                            next_target = start.saturating_add(step).min(end);
+                        }
+                        pos = idx + 1;
+                    }
+                    if start < end || peeked.is_some() {
+                        readers.push(DocumentReader {
+                            format: self.format,
+                            source: self.source,
+                            peeked: peeked.take(),
+                            documents: Documents::Csv {
+                                text,
+                                offset: start,
+                                end,
+                                coercion,
+                                last_width,
+                            },
+                        });
+                    }
+                }
+                readers
+            }
+            other => vec![DocumentReader {
                 format: self.format,
-                source: self.source.clone(),
-                peeked: peeked.take(),
-                documents: Documents::Jsonl {
-                    text: Arc::clone(&text),
-                    offset: start,
-                    end: chunk_end,
-                    line_number: first_line,
-                },
-            });
-            first_line += text[start..chunk_end]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count();
-            start = chunk_end;
+                source: self.source,
+                peeked: self.peeked,
+                documents: other,
+            }],
         }
-        readers
+    }
+}
+
+impl DocumentReader {
+    pub(crate) fn next_projected<S: AsRef<str>>(
+        &mut self,
+        allowed_keys: Option<&[S]>,
+    ) -> Option<Result<(Value, usize), AqError>> {
+        if let Some(peeked) = self.peeked.take() {
+            return Some(Ok(peeked));
+        }
+        self.documents.next_value_projected(allowed_keys)
     }
 }
 
@@ -464,12 +720,31 @@ fn streaming_format(
     detect_conflicts: DetectConflictPolicy,
 ) -> Option<Format> {
     if let Some(format) = override_format {
-        return matches!(format, Format::Json | Format::Jsonl).then_some(format);
+        return matches!(
+            format,
+            Format::Json | Format::Jsonl | Format::Csv | Format::Tsv
+        )
+        .then_some(format);
     }
     match detect_format_from_extension(path) {
-        Some(format) if detect_conflicts != DetectConflictPolicy::Sniff => {
-            matches!(format, Format::Json | Format::Jsonl).then_some(format)
-        }
+        Some(format) if detect_conflicts != DetectConflictPolicy::Sniff => match format {
+            Format::Json | Format::Jsonl => Some(format),
+            Format::Csv | Format::Tsv => {
+                if detect_conflicts == DetectConflictPolicy::Extension {
+                    return Some(format);
+                }
+                // Under WarnFallback, if a .csv/.tsv file opens with '{' or '[',
+                // let whole-input detection check whether it's actually JSON.
+                let trimmed = bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(bytes);
+                let first = trimmed.iter().copied().find(|b| !b.is_ascii_whitespace());
+                if matches!(first, Some(b'{' | b'[')) {
+                    None
+                } else {
+                    Some(format)
+                }
+            }
+            _ => None,
+        },
         Some(_) => None,
         None => {
             let text = std::str::from_utf8(bytes).ok()?;
@@ -669,14 +944,7 @@ fn parse_documents(
             }
             return Ok(documents);
         }
-        Format::Toml => {
-            let value =
-                toml::from_str::<toml::Value>(input).map_err(|error| AqError::ParseInput {
-                    format: "toml",
-                    message: error.to_string(),
-                })?;
-            Ok(vec![Value::from_toml(value)?])
-        }
+        Format::Toml => Ok(vec![Value::from_toml_str(input)?]),
         Format::Yaml => Value::from_yaml_str(input),
         Format::Csv => parse_csv_documents(input, tabular_coercion),
         Format::Tsv => parse_tsv_documents(input, tabular_coercion),
@@ -810,15 +1078,17 @@ fn render_non_raw(
             out.push('\n');
         }
         Format::Yaml => {
+            let mut buf = Vec::new();
+            let mut sort_scratch = Vec::new();
             for (index, value) in values.iter().enumerate() {
                 if index > 0 {
-                    out.push_str("---\n");
+                    buf.extend_from_slice(b"---\n");
                 }
-                out.push_str(&render_yaml_value(&prepare_output_value(
-                    value,
-                    options.sort_keys,
-                ))?);
+                append_yaml_value(&mut buf, value, options.sort_keys, &mut sort_scratch)?;
             }
+            let rendered = String::from_utf8(buf)
+                .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))?;
+            out.push_str(&rendered);
         }
         Format::Csv => {
             for value in values {
@@ -850,9 +1120,7 @@ fn render_raw(values: &[Value], format: Format, options: RenderOptions) -> Resul
         Format::Toml => |value, options| {
             render_toml_value(&prepare_output_value(value, options.sort_keys), options)
         },
-        Format::Yaml => {
-            |value, options| render_yaml_value(&prepare_output_value(value, options.sort_keys))
-        }
+        Format::Yaml => |value, options| render_yaml_value(value, options.sort_keys),
         Format::Csv => |value, _| render_csv_row(value),
         Format::Tsv => |value, _| render_tsv_row(value),
         Format::Table => {
@@ -916,177 +1184,477 @@ pub(crate) fn append_json_line(
     Ok(())
 }
 
+const PARALLEL_SERIALIZE_MIN_ITEMS: usize = 2000;
+
 fn append_json_value(
     out: &mut Vec<u8>,
     value: &Value,
     options: RenderOptions,
     compact: bool,
 ) -> Result<(), AqError> {
-    let prepared = prepare_output_value(value, options.sort_keys);
-    let json = JsonOutput(&prepared);
-    let result = if compact || options.compact {
-        let formatter = JqFormatter {
-            inner: serde_json::ser::CompactFormatter,
-            ascii: options.ascii_output,
-        };
-        json.serialize(&mut serde_json::Serializer::with_formatter(out, formatter))
-    } else {
-        let indent_bytes = match options.json_indent {
-            JsonIndent::Spaces(width) => vec![b' '; usize::from(width)],
-            JsonIndent::Tab => vec![b'\t'],
-        };
-        let formatter = JqFormatter {
-            inner: serde_json::ser::PrettyFormatter::with_indent(&indent_bytes),
-            ascii: options.ascii_output,
-        };
-        json.serialize(&mut serde_json::Serializer::with_formatter(out, formatter))
-    };
-    result.map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
-}
-
-/// serde_json's formatting, plus jq's escaping of DEL (U+007F) in strings
-/// (and of all non-ASCII with `ascii`) and its `-0` for negative zero.
-struct JqFormatter<F> {
-    inner: F,
-    ascii: bool,
-}
-
-impl<F: serde_json::ser::Formatter> serde_json::ser::Formatter for JqFormatter<F> {
-    fn write_f64<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        value: f64,
-    ) -> std::io::Result<()> {
-        if value == 0.0 && value.is_sign_negative() {
-            return writer.write_all(b"-0");
+    let is_compact = compact || options.compact;
+    if let Value::Array(values) = value.untagged() {
+        if values.len() >= PARALLEL_SERIALIZE_MIN_ITEMS {
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(16);
+            if workers > 1 {
+                let slice: &[Value] = values;
+                let chunk_len = slice.len().div_ceil(workers);
+                let sort_keys = options.sort_keys;
+                let ascii = options.ascii_output;
+                let indent = options.json_indent;
+                let chunks: Result<Vec<Vec<u8>>, AqError> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = slice
+                        .chunks(chunk_len)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut buf = Vec::with_capacity(chunk.len() * 64);
+                                let mut sort_scratch = Vec::new();
+                                if is_compact {
+                                    for (i, item) in chunk.iter().enumerate() {
+                                        if i > 0 {
+                                            buf.push(b',');
+                                        }
+                                        write_json_compact(
+                                            &mut buf,
+                                            item,
+                                            sort_keys,
+                                            ascii,
+                                            &mut sort_scratch,
+                                        )?;
+                                    }
+                                } else {
+                                    for (i, item) in chunk.iter().enumerate() {
+                                        if i > 0 {
+                                            buf.extend_from_slice(b",\n");
+                                        }
+                                        write_json_indent(&mut buf, indent, 1);
+                                        write_json_pretty(
+                                            &mut buf,
+                                            item,
+                                            sort_keys,
+                                            ascii,
+                                            indent,
+                                            1,
+                                            &mut sort_scratch,
+                                        )?;
+                                    }
+                                }
+                                Ok(buf)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("json serialize worker should not panic"))
+                        .collect()
+                });
+                let chunks = chunks?;
+                let total_bytes: usize = chunks.iter().map(Vec::len).sum();
+                out.reserve(total_bytes + chunks.len() * 2 + 4);
+                if is_compact {
+                    out.push(b'[');
+                    for (i, chunk) in chunks.iter().enumerate() {
+                        if i > 0 {
+                            out.push(b',');
+                        }
+                        out.extend_from_slice(chunk);
+                    }
+                    out.push(b']');
+                } else {
+                    out.extend_from_slice(b"[\n");
+                    for (i, chunk) in chunks.iter().enumerate() {
+                        if i > 0 {
+                            out.extend_from_slice(b",\n");
+                        }
+                        out.extend_from_slice(chunk);
+                    }
+                    out.extend_from_slice(b"\n]");
+                }
+                return Ok(());
+            }
         }
-        self.inner.write_f64(writer, value)
     }
+    let mut sort_scratch = Vec::new();
+    if is_compact {
+        write_json_compact(
+            out,
+            value,
+            options.sort_keys,
+            options.ascii_output,
+            &mut sort_scratch,
+        )
+    } else {
+        write_json_pretty(
+            out,
+            value,
+            options.sort_keys,
+            options.ascii_output,
+            options.json_indent,
+            0,
+            &mut sort_scratch,
+        )
+    }
+}
 
-    fn write_string_fragment<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        fragment: &str,
-    ) -> std::io::Result<()> {
-        let mut start = 0;
-        for (index, ch) in fragment.char_indices() {
-            if ch != '\u{7f}' && (ch.is_ascii() || !self.ascii) {
+#[inline]
+fn write_json_indent(out: &mut Vec<u8>, indent: JsonIndent, depth: usize) {
+    static SPACES: [u8; 256] = [b' '; 256];
+    static TABS: [u8; 64] = [b'\t'; 64];
+    match indent {
+        JsonIndent::Spaces(width) => {
+            let mut remaining = usize::from(width) * depth;
+            while remaining > 0 {
+                let chunk = remaining.min(SPACES.len());
+                out.extend_from_slice(&SPACES[..chunk]);
+                remaining -= chunk;
+            }
+        }
+        JsonIndent::Tab => {
+            let mut remaining = depth;
+            while remaining > 0 {
+                let chunk = remaining.min(TABS.len());
+                out.extend_from_slice(&TABS[..chunk]);
+                remaining -= chunk;
+            }
+        }
+    }
+}
+
+#[inline]
+fn write_json_f64_bytes(out: &mut Vec<u8>, value: f64) {
+    if value.is_finite() {
+        if let Some(integer) = integral_float(value) {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(integer).as_bytes());
+        } else if value == 0.0 && value.is_sign_negative() {
+            out.extend_from_slice(b"-0");
+        } else {
+            let mut buf = zmij::Buffer::new();
+            out.extend_from_slice(buf.format_finite(value).as_bytes());
+        }
+    } else if value.is_nan() {
+        out.extend_from_slice(b"null");
+    } else if value.is_sign_negative() {
+        out.extend_from_slice(b"-1.7976931348623157e+308");
+    } else {
+        out.extend_from_slice(b"1.7976931348623157e+308");
+    }
+}
+
+fn write_json_str_bytes(out: &mut Vec<u8>, text: &str, ascii: bool) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    out.reserve(len + 2);
+    out.push(b'"');
+    let mut start = 0;
+    let mut i = 0;
+    if !ascii {
+        while i < len {
+            while i < len && JSON_ESCAPE_BYTE[bytes[i] as usize] == 0 {
+                i += 1;
+            }
+            if i >= len {
+                break;
+            }
+            let byte = bytes[i];
+            out.extend_from_slice(&bytes[start..i]);
+            match byte {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                _ => {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[(byte >> 4) as usize],
+                        HEX[(byte & 0x0f) as usize],
+                    ];
+                    out.extend_from_slice(&esc);
+                }
+            }
+            i += 1;
+            start = i;
+        }
+    } else {
+        while i < len {
+            let byte = bytes[i];
+            if byte < 0x80 && JSON_ESCAPE_BYTE[byte as usize] == 0 {
+                i += 1;
                 continue;
             }
-            writer.write_all(&fragment.as_bytes()[start..index])?;
-            let mut units = [0u16; 2];
-            for unit in ch.encode_utf16(&mut units) {
-                write!(writer, "\\u{unit:04x}")?;
+            out.extend_from_slice(&bytes[start..i]);
+            if byte >= 0x80 {
+                let ch = text[i..].chars().next().unwrap();
+                let mut units = [0u16; 2];
+                for &mut unit in ch.encode_utf16(&mut units) {
+                    let esc = [
+                        b'\\',
+                        b'u',
+                        HEX[((unit >> 12) & 0x0f) as usize],
+                        HEX[((unit >> 8) & 0x0f) as usize],
+                        HEX[((unit >> 4) & 0x0f) as usize],
+                        HEX[(unit & 0x0f) as usize],
+                    ];
+                    out.extend_from_slice(&esc);
+                }
+                i += ch.len_utf8();
+            } else {
+                match byte {
+                    b'"' => out.extend_from_slice(b"\\\""),
+                    b'\\' => out.extend_from_slice(b"\\\\"),
+                    b'\n' => out.extend_from_slice(b"\\n"),
+                    b'\r' => out.extend_from_slice(b"\\r"),
+                    b'\t' => out.extend_from_slice(b"\\t"),
+                    0x08 => out.extend_from_slice(b"\\b"),
+                    0x0c => out.extend_from_slice(b"\\f"),
+                    _ => {
+                        let esc = [
+                            b'\\',
+                            b'u',
+                            b'0',
+                            b'0',
+                            HEX[(byte >> 4) as usize],
+                            HEX[(byte & 0x0f) as usize],
+                        ];
+                        out.extend_from_slice(&esc);
+                    }
+                }
+                i += 1;
             }
-            start = index + ch.len_utf8();
+            start = i;
         }
-        writer.write_all(&fragment.as_bytes()[start..])
     }
-
-    fn begin_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.inner.begin_array(writer)
-    }
-
-    fn end_array<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.inner.end_array(writer)
-    }
-
-    fn begin_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        self.inner.begin_array_value(writer, first)
-    }
-
-    fn end_array_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        self.inner.end_array_value(writer)
-    }
-
-    fn begin_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.inner.begin_object(writer)
-    }
-
-    fn end_object<W: ?Sized + std::io::Write>(&mut self, writer: &mut W) -> std::io::Result<()> {
-        self.inner.end_object(writer)
-    }
-
-    fn begin_object_key<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-        first: bool,
-    ) -> std::io::Result<()> {
-        self.inner.begin_object_key(writer, first)
-    }
-
-    fn begin_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        self.inner.begin_object_value(writer)
-    }
-
-    fn end_object_value<W: ?Sized + std::io::Write>(
-        &mut self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        self.inner.end_object_value(writer)
-    }
+    out.extend_from_slice(&bytes[start..]);
+    out.push(b'"');
 }
 
-struct JsonOutput<'a>(&'a Value);
-
-impl Serialize for JsonOutput<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        match self.0 {
-            Value::Null => serializer.serialize_unit(),
-            Value::Bool(value) => serializer.serialize_bool(*value),
-            Value::Integer(value) => serializer.serialize_i64(*value),
-            // The rendered text is already a valid JSON number; parsing it
-            // into a `Number` would lowercase `1E-7` and turn `-0` into `0`.
-            Value::Decimal(value) => {
-                serde_json::Number::from_string_unchecked(value.rendered().to_string())
-                    .serialize(serializer)
-            }
-            Value::Float(value) if value.is_finite() => match integral_float(*value) {
-                Some(integer) => serializer.serialize_i64(integer),
-                None => serializer.serialize_f64(*value),
-            },
-            Value::Float(value) if value.is_nan() => serializer.serialize_unit(),
-            Value::Float(value) => render_json_float(*value)
-                .parse::<serde_json::Number>()
-                .map_err(S::Error::custom)?
-                .serialize(serializer),
-            Value::String(value) => serializer.serialize_str(value),
-            Value::Array(values) => {
-                let mut sequence = serializer.serialize_seq(Some(values.len()))?;
-                for value in values.iter() {
-                    sequence.serialize_element(&JsonOutput(value))?;
+fn write_json_compact<'a>(
+    out: &mut Vec<u8>,
+    value: &'a Value,
+    sort_keys: bool,
+    ascii: bool,
+    sort_scratch: &mut Vec<(&'a str, &'a Value)>,
+) -> Result<(), AqError> {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Integer(n) => {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(*n).as_bytes());
+        }
+        Value::Decimal(d) => out.extend_from_slice(d.rendered().as_bytes()),
+        Value::Float(f) => write_json_f64_bytes(out, *f),
+        Value::String(s) => write_json_str_bytes(out, s, ascii),
+        Value::Array(values) => {
+            out.push(b'[');
+            for (index, item) in values.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
                 }
-                sequence.end()
+                write_json_compact(out, item, sort_keys, ascii, sort_scratch)?;
             }
-            Value::Object(values) => {
-                let mut map = serializer.serialize_map(Some(values.len()))?;
-                for (key, value) in values.iter() {
-                    map.serialize_entry(key, &JsonOutput(value))?;
+            out.push(b']');
+        }
+        Value::Object(values) => {
+            out.push(b'{');
+            if sort_keys && values.len() > 1 {
+                let base = sort_scratch.len();
+                sort_scratch.extend(values.iter().map(|(k, v)| (k.as_str(), v)));
+                sort_scratch[base..].sort_unstable_by(|a, b| a.0.cmp(b.0));
+                let end = sort_scratch.len();
+                for idx in base..end {
+                    if idx > base {
+                        out.push(b',');
+                    }
+                    let (key, val) = sort_scratch[idx];
+                    write_json_str_bytes(out, key, ascii);
+                    out.push(b':');
+                    write_json_compact(out, val, true, ascii, sort_scratch)?;
                 }
-                map.end()
+                sort_scratch.truncate(base);
+            } else {
+                for (index, (key, val)) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.push(b',');
+                    }
+                    write_json_str_bytes(out, key, ascii);
+                    out.push(b':');
+                    write_json_compact(out, val, sort_keys, ascii, sort_scratch)?;
+                }
             }
-            Value::Bytes(value) => value.serialize(serializer),
-            Value::DateTime(_) | Value::Date(_) => self
-                .0
-                .rendered_string()
-                .ok_or_else(|| S::Error::custom("failed to render string-like value"))?
-                .serialize(serializer),
-            Value::Tagged { value, .. } => JsonOutput(value).serialize(serializer),
+            out.push(b'}');
+        }
+        Value::Bytes(bytes) => {
+            out.push(b'[');
+            let mut buf = itoa::Buffer::new();
+            for (index, &b) in bytes.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(buf.format(b).as_bytes());
+            }
+            out.push(b']');
+        }
+        Value::DateTime(_) | Value::Date(_) => {
+            let rendered = value.rendered_string().ok_or_else(|| {
+                AqError::UnsupportedOutputFormat("failed to render string-like value".to_string())
+            })?;
+            write_json_str_bytes(out, &rendered, ascii);
+        }
+        Value::Tagged(tagged) => {
+            write_json_compact(out, &tagged.value, sort_keys, ascii, sort_scratch)?;
         }
     }
+    Ok(())
+}
+
+fn write_json_pretty<'a>(
+    out: &mut Vec<u8>,
+    value: &'a Value,
+    sort_keys: bool,
+    ascii: bool,
+    indent: JsonIndent,
+    depth: usize,
+    sort_scratch: &mut Vec<(&'a str, &'a Value)>,
+) -> Result<(), AqError> {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Integer(n) => {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(*n).as_bytes());
+        }
+        Value::Decimal(d) => out.extend_from_slice(d.rendered().as_bytes()),
+        Value::Float(f) => write_json_f64_bytes(out, *f),
+        Value::String(s) => write_json_str_bytes(out, s, ascii),
+        Value::Array(values) => {
+            if values.is_empty() {
+                out.extend_from_slice(b"[]");
+            } else {
+                out.extend_from_slice(b"[\n");
+                let child_depth = depth + 1;
+                for (index, item) in values.iter().enumerate() {
+                    if index > 0 {
+                        out.extend_from_slice(b",\n");
+                    }
+                    write_json_indent(out, indent, child_depth);
+                    write_json_pretty(
+                        out,
+                        item,
+                        sort_keys,
+                        ascii,
+                        indent,
+                        child_depth,
+                        sort_scratch,
+                    )?;
+                }
+                out.push(b'\n');
+                write_json_indent(out, indent, depth);
+                out.push(b']');
+            }
+        }
+        Value::Object(values) => {
+            if values.is_empty() {
+                out.extend_from_slice(b"{}");
+            } else {
+                out.extend_from_slice(b"{\n");
+                let child_depth = depth + 1;
+                if sort_keys && values.len() > 1 {
+                    let base = sort_scratch.len();
+                    sort_scratch.extend(values.iter().map(|(k, v)| (k.as_str(), v)));
+                    sort_scratch[base..].sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    let end = sort_scratch.len();
+                    for idx in base..end {
+                        if idx > base {
+                            out.extend_from_slice(b",\n");
+                        }
+                        let (key, val) = sort_scratch[idx];
+                        write_json_indent(out, indent, child_depth);
+                        write_json_str_bytes(out, key, ascii);
+                        out.extend_from_slice(b": ");
+                        write_json_pretty(
+                            out,
+                            val,
+                            true,
+                            ascii,
+                            indent,
+                            child_depth,
+                            sort_scratch,
+                        )?;
+                    }
+                    sort_scratch.truncate(base);
+                } else {
+                    for (index, (key, val)) in values.iter().enumerate() {
+                        if index > 0 {
+                            out.extend_from_slice(b",\n");
+                        }
+                        write_json_indent(out, indent, child_depth);
+                        write_json_str_bytes(out, key, ascii);
+                        out.extend_from_slice(b": ");
+                        write_json_pretty(
+                            out,
+                            val,
+                            sort_keys,
+                            ascii,
+                            indent,
+                            child_depth,
+                            sort_scratch,
+                        )?;
+                    }
+                }
+                out.push(b'\n');
+                write_json_indent(out, indent, depth);
+                out.push(b'}');
+            }
+        }
+        Value::Bytes(bytes) => {
+            if bytes.is_empty() {
+                out.extend_from_slice(b"[]");
+            } else {
+                out.extend_from_slice(b"[\n");
+                let child_depth = depth + 1;
+                let mut buf = itoa::Buffer::new();
+                for (index, &b) in bytes.iter().enumerate() {
+                    if index > 0 {
+                        out.extend_from_slice(b",\n");
+                    }
+                    write_json_indent(out, indent, child_depth);
+                    out.extend_from_slice(buf.format(b).as_bytes());
+                }
+                out.push(b'\n');
+                write_json_indent(out, indent, depth);
+                out.push(b']');
+            }
+        }
+        Value::DateTime(_) | Value::Date(_) => {
+            let rendered = value.rendered_string().ok_or_else(|| {
+                AqError::UnsupportedOutputFormat("failed to render string-like value".to_string())
+            })?;
+            write_json_str_bytes(out, &rendered, ascii);
+        }
+        Value::Tagged(tagged) => {
+            write_json_pretty(
+                out,
+                &tagged.value,
+                sort_keys,
+                ascii,
+                indent,
+                depth,
+                sort_scratch,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn render_toml_value(value: &Value, options: RenderOptions) -> Result<String, AqError> {
@@ -1109,12 +1677,526 @@ fn render_toml_value(value: &Value, options: RenderOptions) -> Result<String, Aq
     Ok(out)
 }
 
-fn render_yaml_value(value: &Value) -> Result<String, AqError> {
-    if let Value::Decimal(value) = value.untagged() {
-        return Ok(format!("{}\n", value.rendered()));
+const YAML_SPACES: &[u8] = b"                                                                ";
+
+#[inline]
+fn write_yaml_spaces(out: &mut Vec<u8>, mut count: usize) {
+    while count > 0 {
+        let chunk = count.min(YAML_SPACES.len());
+        out.extend_from_slice(&YAML_SPACES[..chunk]);
+        count -= chunk;
     }
-    serde_yaml_ng::to_string(&value.to_yaml()?)
-        .map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
+}
+
+fn is_yaml_control_or_non_printable(s: &str) -> bool {
+    for &b in s.as_bytes() {
+        if b < 0x20 || b == 0x7f {
+            return true;
+        }
+    }
+    if !s.is_ascii() {
+        for ch in s.chars() {
+            if matches!(
+                ch,
+                '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_yaml_plain_safe(s: &str, in_key: bool) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    if in_key && bytes.len() > 1024 {
+        return false;
+    }
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if matches!(first, b' ' | b'\t') || matches!(last, b' ' | b'\t') {
+        return false;
+    }
+    match first {
+        b',' | b'[' | b']' | b'{' | b'}' | b'#' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\''
+        | b'"' | b'%' | b'@' | b'`' => return false,
+        b'-' | b'?' | b':' if bytes.len() == 1 || matches!(bytes[1], b' ' | b'\t') => {
+            return false;
+        }
+        _ => {}
+    }
+    if (s.starts_with("---") || s.starts_with("..."))
+        && (bytes.len() == 3 || matches!(bytes[3], b' ' | b'\t'))
+    {
+        return false;
+    }
+    if last == b':' {
+        return false;
+    }
+    let mut prev = 0u8;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b < 0x20 || b == 0x7f {
+            return false;
+        }
+        if b == b':' && i + 1 < bytes.len() && matches!(bytes[i + 1], b' ' | b'\t') {
+            return false;
+        }
+        if b == b'#' && matches!(prev, b' ' | b'\t') {
+            return false;
+        }
+        prev = b;
+    }
+    if !s.is_ascii() {
+        for ch in s.chars() {
+            if matches!(
+                ch,
+                '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+            ) {
+                return false;
+            }
+        }
+    }
+    match first {
+        b'~' if s == "~" => return false,
+        b'n' | b'N' if matches!(s, "null" | "Null" | "NULL") => return false,
+        b't' | b'T' if matches!(s, "true" | "True" | "TRUE") => return false,
+        b'f' | b'F' if matches!(s, "false" | "False" | "FALSE") => return false,
+        b'0'..=b'9' | b'+' | b'-' | b'.' if looks_like_yaml_core_number(s) => return false,
+        _ => {}
+    }
+    true
+}
+
+fn can_use_yaml_literal_block(s: &str) -> bool {
+    if !s.contains('\n') || s.ends_with("\n\n") || s.starts_with('\n') {
+        return false;
+    }
+    let bytes = s.as_bytes();
+    if matches!(bytes[0], b' ' | b'\t') {
+        return false;
+    }
+    for &b in bytes {
+        if b != b'\n' && (b < 0x20 || b == 0x7f) {
+            return false;
+        }
+    }
+    if !s.is_ascii() {
+        for ch in s.chars() {
+            if matches!(
+                ch,
+                '\u{0080}'..='\u{009f}' | '\u{2028}' | '\u{2029}' | '\u{feff}'
+            ) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn write_yaml_double_quoted(out: &mut Vec<u8>, s: &str) {
+    out.push(b'"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.extend_from_slice(b"\\\\"),
+            '"' => out.extend_from_slice(b"\\\""),
+            '\0' => out.extend_from_slice(b"\\0"),
+            '\x07' => out.extend_from_slice(b"\\a"),
+            '\x08' => out.extend_from_slice(b"\\b"),
+            '\t' => out.extend_from_slice(b"\\t"),
+            '\n' => out.extend_from_slice(b"\\n"),
+            '\x0b' => out.extend_from_slice(b"\\v"),
+            '\x0c' => out.extend_from_slice(b"\\f"),
+            '\r' => out.extend_from_slice(b"\\r"),
+            '\x1b' => out.extend_from_slice(b"\\e"),
+            c if (c as u32) < 0x20 || c == '\x7f' || matches!(c, '\u{0080}'..='\u{009f}') => {
+                let code = c as u32;
+                let hex = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'x',
+                    hex[((code >> 4) & 0xf) as usize],
+                    hex[(code & 0xf) as usize],
+                ]);
+            }
+            '\u{2028}' => out.extend_from_slice(b"\\L"),
+            '\u{2029}' => out.extend_from_slice(b"\\P"),
+            '\u{feff}' => out.extend_from_slice(b"\\ufeff"),
+            c => {
+                let mut buf = [0u8; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    out.push(b'"');
+}
+
+fn write_yaml_string(out: &mut Vec<u8>, s: &str, block_indent: usize, in_key: bool) {
+    if is_yaml_plain_safe(s, in_key) {
+        out.extend_from_slice(s.as_bytes());
+        return;
+    }
+    if !in_key && can_use_yaml_literal_block(s) {
+        if let Some(body) = s.strip_suffix('\n') {
+            out.push(b'|');
+            for line in body.split('\n') {
+                out.push(b'\n');
+                if !line.is_empty() {
+                    write_yaml_spaces(out, block_indent);
+                    out.extend_from_slice(line.as_bytes());
+                }
+            }
+        } else {
+            out.extend_from_slice(b"|-");
+            for line in s.split('\n') {
+                out.push(b'\n');
+                if !line.is_empty() {
+                    write_yaml_spaces(out, block_indent);
+                    out.extend_from_slice(line.as_bytes());
+                }
+            }
+        }
+        return;
+    }
+    if !is_yaml_control_or_non_printable(s) {
+        out.push(b'\'');
+        let bytes = s.as_bytes();
+        let mut start = 0;
+        while let Some(rel) = memchr::memchr(b'\'', &bytes[start..]) {
+            let idx = start + rel;
+            out.extend_from_slice(&bytes[start..idx]);
+            out.extend_from_slice(b"''");
+            start = idx + 1;
+        }
+        out.extend_from_slice(&bytes[start..]);
+        out.push(b'\'');
+        return;
+    }
+    write_yaml_double_quoted(out, s);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YamlPos {
+    Root,
+    AfterDash,
+    AfterMapKey,
+}
+
+fn yaml_is_nonempty_block(value: &Value) -> bool {
+    match value {
+        Value::Array(v) => !v.is_empty(),
+        Value::Object(v) => !v.is_empty(),
+        Value::Bytes(v) => !v.is_empty(),
+        Value::Tagged(t) if t.tag == crate::value::TOML_LOCAL_DATETIME_TAG => {
+            yaml_is_nonempty_block(&t.value)
+        }
+        _ => false,
+    }
+}
+
+fn write_yaml_f64_bytes(out: &mut Vec<u8>, value: f64) {
+    if value.is_nan() {
+        out.extend_from_slice(b".nan");
+    } else if value.is_infinite() {
+        out.extend_from_slice(if value.is_sign_negative() {
+            b"-.inf"
+        } else {
+            b".inf"
+        });
+    } else if let Some(integer) = integral_float(value) {
+        let mut buf = itoa::Buffer::new();
+        out.extend_from_slice(buf.format(integer).as_bytes());
+    } else {
+        let mut buf = zmij::Buffer::new();
+        out.extend_from_slice(buf.format_finite(value).as_bytes());
+    }
+}
+
+fn write_yaml_node<'a>(
+    out: &mut Vec<u8>,
+    value: &'a Value,
+    indent: usize,
+    pos: YamlPos,
+    sort_keys: bool,
+    sort_scratch: &mut Vec<(&'a str, &'a Value)>,
+) -> Result<(), AqError> {
+    match value {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(b) => out.extend_from_slice(if *b { b"true" } else { b"false" }),
+        Value::Integer(n) => {
+            let mut buf = itoa::Buffer::new();
+            out.extend_from_slice(buf.format(*n).as_bytes());
+        }
+        Value::Decimal(d) => {
+            if let Some(integer) = d.as_i64_exact() {
+                let mut buf = itoa::Buffer::new();
+                out.extend_from_slice(buf.format(integer).as_bytes());
+            } else {
+                out.extend_from_slice(d.rendered().as_bytes());
+            }
+        }
+        Value::Float(f) => write_yaml_f64_bytes(out, *f),
+        Value::String(s) => {
+            let block_indent = match pos {
+                YamlPos::AfterMapKey => indent + 2,
+                YamlPos::Root | YamlPos::AfterDash => indent,
+            };
+            write_yaml_string(out, s, block_indent, false);
+        }
+        Value::DateTime(_) | Value::Date(_) => {
+            let rendered = value.rendered_string().ok_or_else(|| {
+                AqError::UnsupportedOutputFormat("failed to render string-like value".to_string())
+            })?;
+            write_yaml_string(out, &rendered, indent + 2, false);
+        }
+        Value::Array(values) => {
+            if values.is_empty() {
+                out.extend_from_slice(b"[]");
+            } else {
+                for (index, item) in values.iter().enumerate() {
+                    if index == 0 {
+                        match pos {
+                            YamlPos::AfterMapKey => {
+                                out.push(b'\n');
+                                write_yaml_spaces(out, indent);
+                            }
+                            YamlPos::Root | YamlPos::AfterDash => {}
+                        }
+                    } else {
+                        out.push(b'\n');
+                        write_yaml_spaces(out, indent);
+                    }
+                    out.extend_from_slice(b"- ");
+                    write_yaml_node(
+                        out,
+                        item,
+                        indent + 2,
+                        YamlPos::AfterDash,
+                        sort_keys,
+                        sort_scratch,
+                    )?;
+                }
+            }
+        }
+        Value::Bytes(bytes) => {
+            if bytes.is_empty() {
+                out.extend_from_slice(b"[]");
+            } else {
+                let mut buf = itoa::Buffer::new();
+                for (index, &byte) in bytes.iter().enumerate() {
+                    if index == 0 {
+                        if pos == YamlPos::AfterMapKey {
+                            out.push(b'\n');
+                            write_yaml_spaces(out, indent);
+                        }
+                    } else {
+                        out.push(b'\n');
+                        write_yaml_spaces(out, indent);
+                    }
+                    out.extend_from_slice(b"- ");
+                    out.extend_from_slice(buf.format(byte).as_bytes());
+                }
+            }
+        }
+        Value::Object(values) => {
+            if values.is_empty() {
+                out.extend_from_slice(b"{}");
+            } else {
+                let map_indent = match pos {
+                    YamlPos::AfterMapKey => indent + 2,
+                    YamlPos::Root | YamlPos::AfterDash => indent,
+                };
+                if sort_keys {
+                    let base = sort_scratch.len();
+                    sort_scratch.extend(values.iter().map(|(k, v)| (k.as_str(), v)));
+                    sort_scratch[base..].sort_unstable_by(|a, b| a.0.cmp(b.0));
+                    for idx in base..sort_scratch.len() {
+                        let (key, val) = sort_scratch[idx];
+                        if idx == base {
+                            if pos == YamlPos::AfterMapKey {
+                                out.push(b'\n');
+                                write_yaml_spaces(out, map_indent);
+                            }
+                        } else {
+                            out.push(b'\n');
+                            write_yaml_spaces(out, map_indent);
+                        }
+                        write_yaml_map_entry(out, key, val, map_indent, true, sort_scratch)?;
+                    }
+                    sort_scratch.truncate(base);
+                } else {
+                    for (index, (key, val)) in values.iter().enumerate() {
+                        if index == 0 {
+                            if pos == YamlPos::AfterMapKey {
+                                out.push(b'\n');
+                                write_yaml_spaces(out, map_indent);
+                            }
+                        } else {
+                            out.push(b'\n');
+                            write_yaml_spaces(out, map_indent);
+                        }
+                        write_yaml_map_entry(out, key, val, map_indent, false, sort_scratch)?;
+                    }
+                }
+            }
+        }
+        Value::Tagged(tagged) if tagged.tag == crate::value::TOML_LOCAL_DATETIME_TAG => {
+            write_yaml_node(out, &tagged.value, indent, pos, sort_keys, sort_scratch)?;
+        }
+        Value::Tagged(tagged) => {
+            if !tagged.tag.starts_with('!') {
+                out.push(b'!');
+            }
+            out.extend_from_slice(tagged.tag.as_bytes());
+            if yaml_is_nonempty_block(&tagged.value) {
+                match pos {
+                    YamlPos::AfterMapKey => {
+                        write_yaml_node(
+                            out,
+                            &tagged.value,
+                            indent,
+                            YamlPos::AfterMapKey,
+                            sort_keys,
+                            sort_scratch,
+                        )?;
+                    }
+                    YamlPos::Root | YamlPos::AfterDash => {
+                        out.push(b'\n');
+                        write_yaml_spaces(out, indent);
+                        write_yaml_node(
+                            out,
+                            &tagged.value,
+                            indent,
+                            YamlPos::Root,
+                            sort_keys,
+                            sort_scratch,
+                        )?;
+                    }
+                }
+            } else {
+                out.push(b' ');
+                write_yaml_node(
+                    out,
+                    &tagged.value,
+                    indent,
+                    YamlPos::Root,
+                    sort_keys,
+                    sort_scratch,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_yaml_map_entry<'a>(
+    out: &mut Vec<u8>,
+    key: &str,
+    val: &'a Value,
+    map_indent: usize,
+    sort_keys: bool,
+    sort_scratch: &mut Vec<(&'a str, &'a Value)>,
+) -> Result<(), AqError> {
+    write_yaml_string(out, key, map_indent + 2, true);
+    out.push(b':');
+    if yaml_is_nonempty_block(val) {
+        write_yaml_node(
+            out,
+            val,
+            map_indent,
+            YamlPos::AfterMapKey,
+            sort_keys,
+            sort_scratch,
+        )
+    } else {
+        out.push(b' ');
+        write_yaml_node(
+            out,
+            val,
+            map_indent,
+            YamlPos::AfterMapKey,
+            sort_keys,
+            sort_scratch,
+        )
+    }
+}
+
+fn append_yaml_value<'a>(
+    out: &mut Vec<u8>,
+    value: &'a Value,
+    sort_keys: bool,
+    sort_scratch: &mut Vec<(&'a str, &'a Value)>,
+) -> Result<(), AqError> {
+    if let Value::Decimal(value) = value.untagged() {
+        out.extend_from_slice(value.rendered().as_bytes());
+        out.push(b'\n');
+        return Ok(());
+    }
+    if let Value::Array(values) = value {
+        if values.len() >= PARALLEL_SERIALIZE_MIN_ITEMS {
+            let workers = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1)
+                .min(16);
+            if workers > 1 {
+                let slice: &[Value] = values;
+                let chunk_len = slice.len().div_ceil(workers);
+                let chunks: Result<Vec<Vec<u8>>, AqError> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = slice
+                        .chunks(chunk_len)
+                        .map(|chunk| {
+                            scope.spawn(move || {
+                                let mut buf = Vec::with_capacity(chunk.len() * 64);
+                                let mut scratch = Vec::new();
+                                for (i, item) in chunk.iter().enumerate() {
+                                    if i > 0 {
+                                        buf.push(b'\n');
+                                    }
+                                    buf.extend_from_slice(b"- ");
+                                    write_yaml_node(
+                                        &mut buf,
+                                        item,
+                                        2,
+                                        YamlPos::AfterDash,
+                                        sort_keys,
+                                        &mut scratch,
+                                    )?;
+                                }
+                                Ok(buf)
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|h| h.join().expect("yaml serialize worker should not panic"))
+                        .collect()
+                });
+                let chunks = chunks?;
+                let total_bytes: usize = chunks.iter().map(Vec::len).sum();
+                out.reserve(total_bytes + chunks.len() + 2);
+                for (i, chunk) in chunks.iter().enumerate() {
+                    if i > 0 {
+                        out.push(b'\n');
+                    }
+                    out.extend_from_slice(chunk);
+                }
+                out.push(b'\n');
+                return Ok(());
+            }
+        }
+    }
+    write_yaml_node(out, value, 0, YamlPos::Root, sort_keys, sort_scratch)?;
+    out.push(b'\n');
+    Ok(())
+}
+
+fn render_yaml_value(value: &Value, sort_keys: bool) -> Result<String, AqError> {
+    let mut out = Vec::new();
+    let mut sort_scratch = Vec::new();
+    append_yaml_value(&mut out, value, sort_keys, &mut sort_scratch)?;
+    String::from_utf8(out).map_err(|error| AqError::UnsupportedOutputFormat(error.to_string()))
 }
 
 fn prepare_output_value(value: &Value, sort_keys: bool) -> Cow<'_, Value> {
@@ -1125,128 +2207,200 @@ fn prepare_output_value(value: &Value, sort_keys: bool) -> Cow<'_, Value> {
     }
 }
 
+fn parse_next_csv_row(
+    input: &str,
+    offset: &mut usize,
+    end: usize,
+    tabular_coercion: TabularCoercion,
+    last_width: &mut usize,
+) -> Option<Result<(Value, usize), AqError>> {
+    let bytes = input.as_bytes();
+    let mut pos = *offset;
+
+    while pos < end {
+        if bytes[pos] == b'\n' {
+            pos += 1;
+            continue;
+        }
+        if bytes[pos] == b'\r' {
+            pos += if pos + 1 < end && bytes[pos + 1] == b'\n' {
+                2
+            } else {
+                1
+            };
+            continue;
+        }
+        break;
+    }
+    if pos >= end {
+        *offset = end;
+        return None;
+    }
+
+    let row_start = pos;
+    let mut row = Vec::with_capacity(*last_width);
+    loop {
+        if pos < end && bytes[pos] == b'"' {
+            pos += 1;
+            let start = pos;
+            let mut field: Option<String> = None;
+            let mut closed = false;
+            while pos < end {
+                if bytes[pos] == b'"' {
+                    if pos + 1 < end && bytes[pos + 1] == b'"' {
+                        let buf = field.get_or_insert_with(|| input[start..pos].to_string());
+                        buf.push('"');
+                        pos += 2;
+                        continue;
+                    }
+                    closed = true;
+                    break;
+                }
+                if let Some(buf) = &mut field {
+                    let ch = input[pos..].chars().next().unwrap_or('\0');
+                    buf.push(ch);
+                    pos += ch.len_utf8();
+                } else {
+                    pos += 1;
+                }
+            }
+            if !closed {
+                *offset = end;
+                return Some(Err(AqError::ParseInput {
+                    format: "csv",
+                    message: "unterminated quoted field".to_string(),
+                }));
+            }
+            let text = field.unwrap_or_else(|| input[start..pos].to_string());
+            pos += 1; // skip closing '"'
+            row.push(coerce_tabular_field(text, tabular_coercion));
+            if pos < end {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        continue;
+                    }
+                    b'\n' => {
+                        pos += 1;
+                        break;
+                    }
+                    b'\r' => {
+                        pos += if pos + 1 < end && bytes[pos + 1] == b'\n' {
+                            2
+                        } else {
+                            1
+                        };
+                        break;
+                    }
+                    _ => {
+                        *offset = end;
+                        return Some(Err(AqError::ParseInput {
+                            format: "csv",
+                            message: "unexpected characters after closing quote".to_string(),
+                        }));
+                    }
+                }
+            } else {
+                break;
+            }
+        } else {
+            let start = pos;
+            while pos < end {
+                match bytes[pos] {
+                    b',' | b'\n' | b'\r' => break,
+                    b'"' => {
+                        *offset = end;
+                        return Some(Err(AqError::ParseInput {
+                            format: "csv",
+                            message: "unexpected quote in unquoted field".to_string(),
+                        }));
+                    }
+                    _ => pos += 1,
+                }
+            }
+            row.push(coerce_tabular_slice(&input[start..pos], tabular_coercion));
+            if pos < end {
+                match bytes[pos] {
+                    b',' => {
+                        pos += 1;
+                        continue;
+                    }
+                    b'\n' => {
+                        pos += 1;
+                        break;
+                    }
+                    b'\r' => {
+                        pos += if pos + 1 < end && bytes[pos + 1] == b'\n' {
+                            2
+                        } else {
+                            1
+                        };
+                        break;
+                    }
+                    _ => unreachable!(),
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    *offset = pos;
+    *last_width = row.len();
+    Some(Ok((Value::array(row), pos - row_start)))
+}
+
 fn parse_csv_documents(
     input: &str,
     tabular_coercion: TabularCoercion,
 ) -> Result<Vec<Value>, AqError> {
     let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut field = String::new();
-    let mut chars = input.chars().peekable();
-    let mut in_quotes = false;
-    let mut closed_quote = false;
-    let mut quoted_field = false;
-    let mut row_started = false;
-
-    while let Some(ch) = chars.next() {
-        if in_quotes {
-            match ch {
-                '"' => {
-                    if matches!(chars.peek(), Some('"')) {
-                        field.push('"');
-                        let _ = chars.next();
-                    } else {
-                        in_quotes = false;
-                        closed_quote = true;
-                    }
-                }
-                other => field.push(other),
-            }
-            continue;
-        }
-
-        match ch {
-            '"' if field.is_empty() => {
-                in_quotes = true;
-                quoted_field = true;
-                row_started = true;
-            }
-            '"' => {
-                return Err(AqError::ParseInput {
-                    format: "csv",
-                    message: "unexpected quote in unquoted field".to_string(),
-                });
-            }
-            ',' => {
-                row.push(std::mem::take(&mut field));
-                closed_quote = false;
-                quoted_field = false;
-                row_started = true;
-            }
-            '\n' => {
-                finalize_csv_row(
-                    &mut rows,
-                    &mut row,
-                    &mut field,
-                    quoted_field,
-                    row_started,
-                    tabular_coercion,
-                );
-                closed_quote = false;
-                quoted_field = false;
-                row_started = false;
-            }
-            '\r' => {
-                if matches!(chars.peek(), Some('\n')) {
-                    let _ = chars.next();
-                }
-                finalize_csv_row(
-                    &mut rows,
-                    &mut row,
-                    &mut field,
-                    quoted_field,
-                    row_started,
-                    tabular_coercion,
-                );
-                closed_quote = false;
-                quoted_field = false;
-                row_started = false;
-            }
-            other => {
-                if closed_quote {
-                    return Err(AqError::ParseInput {
-                        format: "csv",
-                        message: "unexpected characters after closing quote".to_string(),
-                    });
-                }
-                field.push(other);
-                row_started = true;
-            }
-        }
+    let mut offset = 0;
+    let mut last_width = 0;
+    let end = input.len();
+    while let Some(row) =
+        parse_next_csv_row(input, &mut offset, end, tabular_coercion, &mut last_width)
+    {
+        rows.push(row?.0);
     }
-
-    if in_quotes {
-        return Err(AqError::ParseInput {
-            format: "csv",
-            message: "unterminated quoted field".to_string(),
-        });
-    }
-
-    finalize_csv_row(
-        &mut rows,
-        &mut row,
-        &mut field,
-        quoted_field,
-        row_started,
-        tabular_coercion,
-    );
-
     Ok(rows)
 }
 
-fn finalize_csv_row(
-    rows: &mut Vec<Value>,
-    row: &mut Vec<String>,
-    field: &mut String,
-    quoted_field: bool,
-    row_started: bool,
+fn parse_next_tsv_row(
+    input: &str,
+    offset: &mut usize,
+    end: usize,
+    line_number: &mut usize,
     tabular_coercion: TabularCoercion,
-) {
-    if !row_started && row.is_empty() && field.is_empty() && !quoted_field {
-        return;
+    last_width: &mut usize,
+) -> Option<Result<(Value, usize), AqError>> {
+    let bytes = input.as_bytes();
+    loop {
+        if *offset >= end {
+            return None;
+        }
+        let start = *offset;
+        let line_end = memchr::memchr(b'\n', &bytes[start..end]).map_or(end, |index| start + index);
+        *offset = (line_end + 1).min(end);
+        *line_number += 1;
+        let line = input[start..line_end].trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let mut row = Vec::with_capacity(*last_width);
+        for field in line.split('\t') {
+            if memchr::memchr(b'\\', field.as_bytes()).is_none() {
+                row.push(coerce_tabular_slice(field, tabular_coercion));
+            } else {
+                match parse_tsv_field(field, *line_number) {
+                    Ok(unescaped) => row.push(coerce_tabular_field(unescaped, tabular_coercion)),
+                    Err(error) => return Some(Err(error)),
+                }
+            }
+        }
+        *last_width = row.len();
+        return Some(Ok((Value::array(row), line_end - start)));
     }
-    row.push(std::mem::take(field));
-    rows.push(csv_row_value(std::mem::take(row), tabular_coercion));
 }
 
 fn parse_tsv_documents(
@@ -1254,16 +2408,19 @@ fn parse_tsv_documents(
     tabular_coercion: TabularCoercion,
 ) -> Result<Vec<Value>, AqError> {
     let mut rows = Vec::new();
-    for (line_number, raw_line) in input.lines().enumerate() {
-        let line = raw_line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = Vec::new();
-        for field in line.split('\t') {
-            fields.push(parse_tsv_field(field, line_number + 1)?);
-        }
-        rows.push(csv_row_value(fields, tabular_coercion));
+    let mut offset = 0;
+    let mut line_number = 0;
+    let mut last_width = 0;
+    let end = input.len();
+    while let Some(row) = parse_next_tsv_row(
+        input,
+        &mut offset,
+        end,
+        &mut line_number,
+        tabular_coercion,
+        &mut last_width,
+    ) {
+        rows.push(row?.0);
     }
     Ok(rows)
 }
@@ -1340,13 +2497,11 @@ fn row_width(row: &Value) -> Option<usize> {
     }
 }
 
-fn csv_row_value(fields: Vec<String>, tabular_coercion: TabularCoercion) -> Value {
-    Value::array(
-        fields
-            .into_iter()
-            .map(|field| coerce_tabular_field(field, tabular_coercion))
-            .collect(),
-    )
+fn coerce_tabular_slice(field: &str, tabular_coercion: TabularCoercion) -> Value {
+    match tabular_coercion {
+        TabularCoercion::Strings => Value::String(field.to_string()),
+        TabularCoercion::InferScalars => infer_tabular_scalar_slice(field),
+    }
 }
 
 fn coerce_tabular_field(field: String, tabular_coercion: TabularCoercion) -> Value {
@@ -1356,20 +2511,51 @@ fn coerce_tabular_field(field: String, tabular_coercion: TabularCoercion) -> Val
     }
 }
 
-fn infer_tabular_scalar(field: String) -> Value {
-    if field.is_empty() {
-        return Value::String(field);
+fn infer_tabular_scalar_slice(field: &str) -> Value {
+    if let Some(value) = try_infer_scalar(field) {
+        return value;
     }
+    Value::String(field.to_string())
+}
 
-    let Ok(value) = parse_json_str(&field) else {
-        return Value::String(field);
-    };
+fn infer_tabular_scalar(field: String) -> Value {
+    if let Some(value) = try_infer_scalar(&field) {
+        return value;
+    }
+    Value::String(field)
+}
 
-    match value.untagged() {
-        Value::Null | Value::Bool(_) | Value::Integer(_) | Value::Decimal(_) | Value::Float(_) => {
-            value
+fn try_infer_scalar(field: &str) -> Option<Value> {
+    let trimmed = field.trim();
+    let first = *trimmed.as_bytes().first()?;
+    match first {
+        b't' => (trimmed == "true").then_some(Value::Bool(true)),
+        b'f' => (trimmed == "false").then_some(Value::Bool(false)),
+        b'n' => (trimmed == "null").then_some(Value::Null),
+        b'-' | b'0'..=b'9' => {
+            let bytes = trimmed.as_bytes();
+            let is_plain_int = !bytes.contains(&b'.')
+                && !bytes.contains(&b'e')
+                && !bytes.contains(&b'E')
+                && trimmed != "-0"
+                && !((bytes[0] == b'0' && bytes.len() > 1)
+                    || (bytes[0] == b'-' && bytes.len() > 2 && bytes[1] == b'0'));
+            if is_plain_int {
+                if let Ok(integer) = trimmed.parse::<i64>() {
+                    return Some(Value::Integer(integer));
+                }
+            }
+            let value = parse_json_str(trimmed).ok()?;
+            match value.untagged() {
+                Value::Null
+                | Value::Bool(_)
+                | Value::Integer(_)
+                | Value::Decimal(_)
+                | Value::Float(_) => Some(value),
+                _ => None,
+            }
         }
-        _ => Value::String(field),
+        _ => None,
     }
 }
 
@@ -1386,7 +2572,7 @@ fn render_csv_row(value: &Value) -> Result<String, AqError> {
 }
 
 fn render_csv_field(value: &Value) -> Result<String, AqError> {
-    match value {
+    match value.untagged() {
         Value::Null => Ok(String::new()),
         Value::String(_) | Value::DateTime(_) | Value::Date(_) => {
             let escaped = render_scalar_text(value)?.replace('"', "\"\"");
@@ -1415,7 +2601,7 @@ fn render_tsv_row(value: &Value) -> Result<String, AqError> {
 }
 
 fn render_tsv_field(value: &Value) -> Result<String, AqError> {
-    match value {
+    match value.untagged() {
         Value::Null => Ok(String::new()),
         Value::String(_) | Value::DateTime(_) | Value::Date(_) => {
             let mut out = String::new();
@@ -1455,11 +2641,11 @@ fn render_scalar_text(value: &Value) -> Result<String, AqError> {
         return Ok(value);
     }
     match value.untagged() {
-        Value::Null | Value::Bool(_) | Value::Integer(_) | Value::Decimal(_) | Value::Float(_) => {
-            serde_json::to_string(&value.to_json()?).map_err(|error| {
-                AqError::UnsupportedOutputFormat(format!("failed to render scalar value: {error}"))
-            })
-        }
+        Value::Null => Ok("null".to_string()),
+        Value::Bool(v) => Ok(if *v { "true" } else { "false" }.to_string()),
+        Value::Integer(v) => Ok(v.to_string()),
+        Value::Decimal(v) => Ok(v.rendered().to_string()),
+        Value::Float(v) => Ok(render_json_float(*v)),
         other => Err(AqError::UnsupportedOutputFormat(format!(
             "{} is not valid in a scalar field",
             value_kind(other)
@@ -1567,7 +2753,9 @@ fn render_object_table(rows: &[Value]) -> Result<String, AqError> {
     for row in rows {
         if let Value::Object(fields) = row.untagged() {
             for key in fields.keys() {
-                headers.entry(key.clone()).or_insert(());
+                if !headers.contains_key(key.as_str()) {
+                    headers.insert(key.to_string(), ());
+                }
             }
         }
     }
@@ -1579,7 +2767,7 @@ fn render_object_table(rows: &[Value]) -> Result<String, AqError> {
         let mut cells = vec![String::new(); headers.len()];
         if let Value::Object(fields) = row.untagged() {
             for (index, header) in headers.iter().enumerate() {
-                if let Some(value) = fields.get(header) {
+                if let Some(value) = fields.get(header.as_str()) {
                     cells[index] = render_table_cell(value)?;
                     column_kinds[index] = merge_table_column_kind(column_kinds[index], value);
                 }
@@ -1787,7 +2975,7 @@ fn value_kind(value: &Value) -> &'static str {
         Value::Bytes(_) => "bytes",
         Value::DateTime(_) => "datetime",
         Value::Date(_) => "date",
-        Value::Tagged { value, .. } => value_kind(value),
+        Value::Tagged(tagged) => value_kind(&tagged.value),
     }
 }
 
@@ -1901,11 +3089,8 @@ mod tests {
         assert_eq!(
             values,
             vec![Value::object(crate::value::ObjectMap::from_iter([(
-                "value".to_string(),
-                Value::Tagged {
-                    tag: "!Thing".to_string(),
-                    value: Box::new(Value::String("x".to_string())),
-                }
+                "value".into(),
+                Value::tagged("!Thing", Value::String("x".to_string()))
             )]))]
         );
 
@@ -1967,7 +3152,7 @@ mod tests {
         assert_eq!(
             documents[0].value,
             Value::object(crate::value::ObjectMap::from_iter([(
-                "name".to_string(),
+                "name".into(),
                 Value::String("alice".to_string())
             )]))
         );
@@ -1981,7 +3166,7 @@ mod tests {
         let date = chrono::NaiveDate::from_ymd_opt(2026, 9, 23).expect("date should parse");
         let value = Value::object(crate::value::ObjectMap::from_iter([
             (
-                "numbers".to_string(),
+                "numbers".into(),
                 Value::array(vec![
                     Value::Decimal(
                         DecimalValue::parse("123456789012345678901234567890.125")
@@ -1992,19 +3177,19 @@ mod tests {
                     Value::Float(f64::INFINITY),
                 ]),
             ),
-            ("bytes".to_string(), Value::Bytes(vec![0, 127, 255])),
+            ("bytes".into(), Value::Bytes(vec![0, 127, 255])),
             (
-                "text".to_string(),
+                "text".into(),
                 Value::String("quote\" and newline\n".to_string()),
             ),
-            ("datetime".to_string(), Value::DateTime(datetime)),
-            ("date".to_string(), Value::Date(date)),
+            ("datetime".into(), Value::DateTime(datetime)),
+            ("date".into(), Value::Date(date)),
             (
-                "tagged".to_string(),
-                Value::Tagged {
-                    tag: "!Example".to_string(),
-                    value: Box::new(Value::array(vec![Value::Null, Value::Bool(true)])),
-                },
+                "tagged".into(),
+                Value::tagged(
+                    "!Example",
+                    Value::array(vec![Value::Null, Value::Bool(true)]),
+                ),
             ),
         ]));
 
@@ -2088,12 +3273,12 @@ mod tests {
         let rendered = render(
             &[
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("alice".to_string())),
-                    ("role".to_string(), Value::String("admin".to_string())),
+                    ("name".into(), Value::String("alice".to_string())),
+                    ("role".into(), Value::String("admin".to_string())),
                 ])),
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("bob".to_string())),
-                    ("role".to_string(), Value::String("ops".to_string())),
+                    ("name".into(), Value::String("bob".to_string())),
+                    ("role".into(), Value::String("ops".to_string())),
                 ])),
             ],
             Format::Table,
@@ -2111,12 +3296,12 @@ mod tests {
         let rendered = render(
             &[Value::array(vec![
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("alice".to_string())),
-                    ("role".to_string(), Value::String("admin".to_string())),
+                    ("name".into(), Value::String("alice".to_string())),
+                    ("role".into(), Value::String("admin".to_string())),
                 ])),
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("bob".to_string())),
-                    ("role".to_string(), Value::String("ops".to_string())),
+                    ("name".into(), Value::String("bob".to_string())),
+                    ("role".into(), Value::String("ops".to_string())),
                 ])),
             ])],
             Format::Table,
@@ -2154,14 +3339,14 @@ mod tests {
         let rendered = render(
             &[
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("alice".to_string())),
-                    ("count".to_string(), Value::Integer(12)),
-                    ("score".to_string(), Value::Float(3.5)),
+                    ("name".into(), Value::String("alice".to_string())),
+                    ("count".into(), Value::Integer(12)),
+                    ("score".into(), Value::Float(3.5)),
                 ])),
                 Value::object(crate::value::ObjectMap::from_iter([
-                    ("name".to_string(), Value::String("bob".to_string())),
-                    ("count".to_string(), Value::Integer(2)),
-                    ("score".to_string(), Value::Integer(42)),
+                    ("name".into(), Value::String("bob".to_string())),
+                    ("count".into(), Value::Integer(2)),
+                    ("score".into(), Value::Integer(42)),
                 ])),
             ],
             Format::Table,
@@ -2188,5 +3373,82 @@ mod tests {
         assert!(error
             .to_string()
             .contains("table output does not support --raw-output"));
+    }
+
+    #[test]
+    fn pure_rust_yaml_roundtrips_edge_cases() {
+        let original = Value::object(crate::value::ObjectMap::from_iter([
+            ("empty".into(), Value::String(String::new())),
+            ("null_str".into(), Value::String("null".to_string())),
+            ("bool_str".into(), Value::String("true".to_string())),
+            ("num_str".into(), Value::String("0x10".to_string())),
+            ("doc_sep".into(), Value::String("---".to_string())),
+            ("colon_space".into(), Value::String("a: b".to_string())),
+            ("single_quote".into(), Value::String("it's: ok".to_string())),
+            (
+                "multiline_clip".into(),
+                Value::String("line1\nline2\n".to_string()),
+            ),
+            (
+                "multiline_strip".into(),
+                Value::String("line1\nline2".to_string()),
+            ),
+            (
+                "multiline_keep".into(),
+                Value::String("line1\n\n".to_string()),
+            ),
+            ("control".into(), Value::String("a\tb\rc\0d".to_string())),
+            (
+                "tagged_map".into(),
+                Value::tagged(
+                    "!Thing",
+                    Value::object(crate::value::ObjectMap::from_iter([
+                        ("b".into(), Value::Integer(2)),
+                        ("a".into(), Value::Integer(1)),
+                    ])),
+                ),
+            ),
+            (
+                "tagged_seq".into(),
+                Value::tagged(
+                    "!List",
+                    Value::array(vec![Value::Integer(1), Value::Integer(2)]),
+                ),
+            ),
+            (
+                "nested_seq".into(),
+                Value::array(vec![
+                    Value::array(vec![Value::Integer(1), Value::Integer(2)]),
+                    Value::array(vec![]),
+                ]),
+            ),
+        ]));
+
+        let rendered = render(
+            std::slice::from_ref(&original),
+            Format::Yaml,
+            RenderOptions::default(),
+        )
+        .expect("yaml should render");
+        let parsed = parse_text(&rendered, Format::Yaml).expect("yaml should re-parse");
+        assert_eq!(parsed, vec![original.clone()]);
+
+        let sorted = render(
+            std::slice::from_ref(&original),
+            Format::Yaml,
+            RenderOptions {
+                sort_keys: true,
+                ..RenderOptions::default()
+            },
+        )
+        .expect("sorted yaml should render");
+        assert!(sorted.find("bool_str:").unwrap() < sorted.find("colon_space:").unwrap());
+
+        let aliased = parse_text("base: &b\n  x: 1\ncopy: *b\n", Format::Yaml)
+            .expect("aliases should resolve");
+        assert_eq!(aliased.len(), 1);
+        assert!(parse_text("loop: &l [*l]\n", Format::Yaml).is_err());
+        assert!(parse_text("a: 1\na: 2\n", Format::Yaml).is_err());
+        assert!(parse_text("? [1, 2]\n: v\n", Format::Yaml).is_err());
     }
 }
