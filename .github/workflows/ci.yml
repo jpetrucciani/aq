@@ -45,13 +45,18 @@ jobs:
       matrix:
         os:
           - ubuntu-latest
-          - macos-14
+          - macos-latest
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
       - name: cargo build --release --all-features
         run: cargo build --release --all-features
+      - name: smoke test release binary
+        run: |
+          ./target/release/aq --version
+          test "$(./target/release/aq -n '1 + 1')" = "2"
+          test "$(./target/release/aq -n --starlark '1 + 2')" = "3"
 
   jq-compat:
     name: jq compatibility

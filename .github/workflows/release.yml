@@ -147,7 +147,6 @@ jobs:
           CC_x86_64_unknown_linux_musl: musl-gcc
           CC_aarch64_unknown_linux_musl: musl-gcc
           CARGO_PROFILE_RELEASE_STRIP: 'false'
-          CARGO_PROFILE_RELEASE_LTO: 'false'
         run: |
           set -euo pipefail
           TEMP_ROOT="${RUNNER_TEMP}"
@@ -158,6 +157,13 @@ jobs:
           PGO_TARGET_DIR="${TEMP_ROOT}/aq-pgo-target-${TARGET}"
           rm -rf "${PGO_DIR}" "${PGO_TARGET_DIR}"
           mkdir -p "${PGO_DIR}"
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=fat
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1
+            export CARGO_PROFILE_RELEASE_PANIC=unwind
+          else
+            export CARGO_PROFILE_RELEASE_LTO=false
+          fi
           EXTRA_FLAGS=""
           if [ "${IS_MUSL}" = "true" ]; then
             EXTRA_FLAGS="-C target-feature=+crt-static"
